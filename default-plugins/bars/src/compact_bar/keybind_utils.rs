@@ -407,6 +407,7 @@ impl KeybindProcessor {
                     |action: &Action| matches!(action, Action::ToggleFocusFullscreen),
                     |action: &Action| matches!(action, Action::ToggleFloatingPanes),
                     |action: &Action| matches!(action, Action::TogglePaneEmbedOrFloating),
+                    |action: &Action| matches!(action, Action::ToggleBars { .. }),
                     |action: &Action| {
                         matches!(
                             action,
@@ -418,6 +419,7 @@ impl KeybindProcessor {
                             }
                         )
                     },
+                    |action: &Action| matches!(action, Action::ToggleStackListOrientation),
                     |action: &Action| {
                         matches!(
                             action,
@@ -693,6 +695,7 @@ impl KeybindProcessor {
             },
             InputMode::Session => {
                 let ordered_predicates = vec![
+                    |action: &Action| matches!(action, Action::ToggleSessionCard),
                     |action: &Action| matches!(action, Action::Detach),
                     |action: &Action| {
                         matches!(

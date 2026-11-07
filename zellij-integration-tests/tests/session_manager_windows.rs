@@ -82,7 +82,7 @@ fn selected_session_line(grid_snapshot: &GridSnapshot, name: &str) -> bool {
 }
 
 fn open_sessions_tab(zellij: &TestSession, other: &str) {
-    zellij.send_stdin(&keys::F9);
+    zellij.send_stdin(&keys::INBOX_KEY);
     zellij.wait_until(
         "the session manager opens on the sessions",
         |grid_snapshot| grid_snapshot.contains("<F1> all keys") && grid_snapshot.contains(other),
@@ -211,9 +211,9 @@ fn alt_w_in_the_inbox_opens_the_items_pane_in_a_window() {
     zellij.wait_until("the item reached this session", |grid_snapshot| {
         grid_snapshot.lines()[0].contains("need you")
     });
-    zellij.send_stdin(&keys::F9);
+    zellij.send_stdin(&keys::INBOX_KEY);
     zellij.wait_until("the inbox selects the item", |grid_snapshot| {
-        grid_snapshot.contains("NEEDS YOU") && grid_snapshot.contains("Deploy now?")
+        grid_snapshot.contains("Inbox (1)") && grid_snapshot.contains("Deploy now?")
     });
     zellij.send_stdin(&keys::alt('w'));
     confirm_warning(&zellij, false);
@@ -291,11 +291,11 @@ fn open_inbox_on(zellij: &TestSession, text: &str) {
     zellij.wait_until("the item reached this session", |grid_snapshot| {
         grid_snapshot.lines()[0].contains("need you")
     });
-    zellij.send_stdin(&keys::F9);
+    zellij.send_stdin(&keys::INBOX_KEY);
     zellij.wait_until("the inbox selects the item", |grid_snapshot| {
-        grid_snapshot.contains("NEEDS YOU")
+        grid_snapshot.contains("Inbox (1)")
             && grid_snapshot.contains(text)
-            && grid_snapshot.contains("<ENTER> go there")
+            && grid_snapshot.contains("<c> dismiss")
     });
 }
 
@@ -375,7 +375,7 @@ fn alt_x_in_the_inbox_on_this_session_goes_to_the_pane_and_disconnects_the_other
     zellij.send_stdin(&keys::alt('x'));
     wait_for_exit(&bystander, "the other client was not disconnected");
     let grid_snapshot = zellij.wait_until("this client is on the item's tab", |grid_snapshot| {
-        grid_snapshot.status_bar_appears() && !grid_snapshot.contains("<ENTER> go there")
+        grid_snapshot.status_bar_appears() && !grid_snapshot.contains("<c> dismiss")
     });
     assert!(
         !zellij.main_client().has_exited(),

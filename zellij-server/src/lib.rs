@@ -10,6 +10,7 @@ pub mod os_input_output;
 pub mod output;
 pub mod panes;
 pub mod tab;
+pub mod vt_parser;
 
 pub mod attention;
 pub mod background_jobs;
@@ -21,6 +22,7 @@ mod mobile_web;
 pub mod nested_guest;
 pub mod notifications;
 mod pane_groups;
+pub mod pane_mirror;
 mod plugins;
 mod pty;
 mod pty_writer;
@@ -53,7 +55,7 @@ use zellij_utils::pane_size::Size;
 
 use zellij_utils::input::cli_assets::CliAssets;
 use zellij_utils::input::options::{PaneFrameStyle, DEFAULT_WORD_SEPARATORS};
-use zellij_utils::input::window::WindowSettings;
+use zellij_utils::input::terminal::TerminalSettings;
 
 use wasmi::Engine;
 
@@ -164,8 +166,9 @@ pub enum ServerInstruction {
         write_config_to_disk: bool,
     },
     ConfigWrittenToDisk(Config),
-    WindowSettingsChanged(ClientId, Box<WindowSettings>),
+    TerminalSettingsChanged(ClientId, Box<TerminalSettings>),
     FontFamilies(ClientId, Vec<String>),
+    AdoptSessionHistory(ClientId, zellij_utils::session_history::SessionHistory),
     HostTerminalThemeModeChanged(Option<ClientId>, HostTerminalThemeMode),
     FailedToWriteConfigToDisk(ClientId, Option<PathBuf>), // Pathbuf - file we failed to write
     ReadConfig {
@@ -310,8 +313,11 @@ impl From<&ServerInstruction> for ServerContext {
             ServerInstruction::WebServerStarted(..) => ServerContext::WebServerStarted,
             ServerInstruction::FailedToStartWebServer(..) => ServerContext::FailedToStartWebServer,
             ServerInstruction::ConfigWrittenToDisk(..) => ServerContext::ConfigWrittenToDisk,
-            ServerInstruction::WindowSettingsChanged(..) => ServerContext::WindowSettingsChanged,
+            ServerInstruction::TerminalSettingsChanged(..) => {
+                ServerContext::TerminalSettingsChanged
+            },
             ServerInstruction::FontFamilies(..) => ServerContext::FontFamilies,
+            ServerInstruction::AdoptSessionHistory(..) => ServerContext::AdoptSessionHistory,
             ServerInstruction::HostTerminalThemeModeChanged(..) => {
                 ServerContext::HostTerminalThemeModeChanged
             },
@@ -1076,6 +1082,7 @@ pub(crate) struct SessionMetaData {
     pub key_passthrough_clients: HashMap<ClientId, PaneId>,
     pub popup_clients: HashSet<ClientId>,
     pub modal_popup_clients: HashSet<ClientId>,
+    pub live_view_captures: crate::pane_mirror::SharedLiveViewCaptures,
     pub terminal_command_submitted: Arc<std::sync::atomic::AtomicBool>,
     pub web_sharing: WebSharing, // this is a special attribute explicitly set on session
     // initialization because we don't want it to be overridden by
@@ -1089,28 +1096,28 @@ pub(crate) struct SessionMetaData {
     config_file_path: Option<PathBuf>,
     config_file: ConfigFileState,
     applied_env: AppliedEnv,
-    sent_window_settings: HashMap<ClientId, WindowSettings>,
+    sent_terminal_settings: HashMap<ClientId, TerminalSettings>,
     font_families: HashMap<ClientId, Vec<String>>,
     pub live_sessions: crate::attention::peers::LiveSessions,
 }
 
 impl SessionMetaData {
-    fn send_window_settings_if_changed(&mut self, client_id: ClientId, config: &Config) {
-        let settings = WindowSettings::from_config(config);
-        if self.sent_window_settings.get(&client_id) == Some(&settings) {
+    fn send_terminal_settings_if_changed(&mut self, client_id: ClientId, config: &Config) {
+        let settings = TerminalSettings::from_config(config);
+        if self.sent_terminal_settings.get(&client_id) == Some(&settings) {
             return;
         }
-        self.sent_window_settings
+        self.sent_terminal_settings
             .insert(client_id, settings.clone());
         let _ = self
             .senders
-            .send_to_server(ServerInstruction::WindowSettingsChanged(
+            .send_to_server(ServerInstruction::TerminalSettingsChanged(
                 client_id,
                 Box::new(settings),
             ));
     }
     fn forget_window_client(&mut self, client_id: ClientId) {
-        self.sent_window_settings.remove(&client_id);
+        self.sent_terminal_settings.remove(&client_id);
         self.font_families.remove(&client_id);
     }
     fn config_snapshot_for(&self, client_id: ClientId) -> ConfigSnapshot {
@@ -1156,6 +1163,9 @@ impl SessionMetaData {
     pub fn remove_key_passthrough_client(&mut self, client_id: ClientId) {
         self.popup_clients.remove(&client_id);
         self.modal_popup_clients.remove(&client_id);
+        if let Ok(mut captures) = self.live_view_captures.lock() {
+            captures.forget_client(client_id);
+        }
         self.remove_key_passthrough_client_with_notify(client_id, true);
     }
     pub fn remove_key_passthrough_client_with_notify(
@@ -1217,7 +1227,7 @@ impl SessionMetaData {
         let mut new_plugin_config = None;
         let mut converted_keybinds: Vec<(Arc<Keybinds>, SharedKeybinds)> = vec![];
         for (client_id, new_config) in config_changes {
-            self.send_window_settings_if_changed(client_id, &new_config);
+            self.send_terminal_settings_if_changed(client_id, &new_config);
             self.follow_keybinds_dir(&new_config);
             self.sync_pane_env(new_config.env.inner());
             let pane_env = self.applied_env.pane_env();
@@ -1359,9 +1369,35 @@ impl SessionMetaData {
                 .send_to_screen(ScreenInstruction::SetGraphemeClusters(
                     new_config.options.grapheme_clusters.unwrap_or(true),
                 ));
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetMirrorResizesSourcePane(
+                    new_config
+                        .options
+                        .mirror_resizes_source_pane
+                        .unwrap_or(true),
+                ));
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetLiveViewReleaseKey(
+                    new_config.options.live_view_release_key.clone(),
+                ));
             let _ = self.senders.send_to_screen(ScreenInstruction::SetOnQuit(
                 new_config.options.on_quit.unwrap_or_default(),
             ));
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetHiddenBarsNotification(
+                    new_config.options.hidden_bars_notification.unwrap_or(true),
+                ));
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetModeHintsWhenBarsHidden(
+                    new_config
+                        .options
+                        .mode_hints_when_bars_hidden
+                        .unwrap_or(true),
+                ));
             let _ = self
                 .senders
                 .send_to_screen(ScreenInstruction::SetAttentionConfig(
@@ -1423,6 +1459,9 @@ impl Drop for SessionMetaData {
         if let Some(watcher) = self.config_file.keybinds_dir_watcher.as_mut() {
             watcher.stop();
         }
+        let _ = self
+            .senders
+            .send_to_screen(ScreenInstruction::SessionEnding);
         let _ = self.senders.send_to_pty(PtyInstruction::Exit);
         let _ = self.senders.send_to_screen(ScreenInstruction::Exit);
         let _ = self.senders.send_to_plugin(PluginInstruction::Exit);
@@ -1751,6 +1790,10 @@ impl AppliedEnv {
         pane_env
     }
 }
+
+#[cfg(test)]
+#[path = "unit/golden.rs"]
+pub(crate) mod golden;
 
 #[cfg(test)]
 mod env_sync_tests {
@@ -2679,6 +2722,7 @@ mod session_state_tests {
             key_passthrough_clients: HashMap::new(),
             popup_clients: HashSet::new(),
             modal_popup_clients: HashSet::new(),
+            live_view_captures: Default::default(),
             terminal_command_submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             web_sharing: WebSharing::Off,
             screen_thread: None,
@@ -2692,7 +2736,7 @@ mod session_state_tests {
                 ..Default::default()
             },
             applied_env: AppliedEnv::default(),
-            sent_window_settings: HashMap::new(),
+            sent_terminal_settings: HashMap::new(),
             font_families: HashMap::new(),
             live_sessions: Default::default(),
         };
@@ -2719,16 +2763,16 @@ mod session_state_tests {
         (session_data, server_receiver)
     }
 
-    fn pushed_window_settings(
+    fn pushed_terminal_settings(
         server_receiver: &zellij_utils::channels::Receiver<(
             ServerInstruction,
             zellij_utils::errors::ErrorContext,
         )>,
-    ) -> Vec<(ClientId, WindowSettings)> {
+    ) -> Vec<(ClientId, TerminalSettings)> {
         server_receiver
             .try_iter()
             .filter_map(|(instruction, _)| match instruction {
-                ServerInstruction::WindowSettingsChanged(client_id, settings) => {
+                ServerInstruction::TerminalSettingsChanged(client_id, settings) => {
                     Some((client_id, *settings))
                 },
                 _ => None,
@@ -2762,24 +2806,24 @@ theme \"first\"
 ";
 
     #[test]
-    fn window_settings_are_pushed_only_when_they_or_the_theme_change() {
+    fn terminal_settings_are_pushed_only_when_they_or_the_theme_change() {
         let session_configuration = session_configuration_with_one_client(TWO_THEMES);
         let (session_data, server_receiver) = test_session_with_server(session_configuration);
 
-        reconfigure_session(&session_data, 1, "window { blur true; }", false);
-        let pushed = pushed_window_settings(&server_receiver);
+        reconfigure_session(&session_data, 1, "terminal { blur true; }", false);
+        let pushed = pushed_terminal_settings(&server_receiver);
         assert_eq!(pushed.len(), 1);
         assert_eq!(pushed[0].0, 1);
         assert_eq!(pushed[0].1.section.blur, Some(true));
 
         reconfigure_session(&session_data, 1, "simplified_ui true", false);
         assert!(
-            pushed_window_settings(&server_receiver).is_empty(),
+            pushed_terminal_settings(&server_receiver).is_empty(),
             "a change the window does not read was pushed to it"
         );
 
         reconfigure_session(&session_data, 1, "theme \"second\"", false);
-        let pushed = pushed_window_settings(&server_receiver);
+        let pushed = pushed_terminal_settings(&server_receiver);
         assert_eq!(pushed.len(), 1, "a new theme did not reach the window");
         assert_eq!(
             pushed[0]
@@ -2797,8 +2841,8 @@ theme \"first\"
     fn a_disconnected_window_is_forgotten_so_a_reconnect_is_told_again() {
         let session_configuration = session_configuration_with_one_client(TWO_THEMES);
         let (session_data, server_receiver) = test_session_with_server(session_configuration);
-        reconfigure_session(&session_data, 1, "window { blur true; }", false);
-        assert_eq!(pushed_window_settings(&server_receiver).len(), 1);
+        reconfigure_session(&session_data, 1, "terminal { blur true; }", false);
+        assert_eq!(pushed_terminal_settings(&server_receiver).len(), 1);
         session_data
             .write()
             .unwrap()
@@ -2817,12 +2861,12 @@ theme \"first\"
         {
             let session = session_data.read().unwrap();
             let session = session.as_ref().unwrap();
-            assert!(session.sent_window_settings.is_empty());
+            assert!(session.sent_terminal_settings.is_empty());
             assert!(session.font_families.is_empty());
         }
         reconfigure_session(&session_data, 1, "simplified_ui true", false);
         assert_eq!(
-            pushed_window_settings(&server_receiver).len(),
+            pushed_terminal_settings(&server_receiver).len(),
             1,
             "a window that reconnected was not told its settings"
         );
@@ -3358,6 +3402,16 @@ fn handle_new_connection(
             );
             return Ok(());
         },
+        ClientToServerMsg::PaneMirror { payload } => {
+            crate::pane_mirror::source::serve_mirror_connection(
+                session_data,
+                receiver,
+                #[cfg(windows)]
+                reply_stream,
+                payload,
+            );
+            return Ok(());
+        },
         first_instruction => {
             return handle_client_connection(
                 session_data,
@@ -3819,11 +3873,12 @@ pub fn start_server_impl(
                     _ => false,
                 };
                 let host_terminal_env = cli_assets.host_terminal_env.clone();
-                let in_desktop_window = host_terminal_env
-                    .contains_key(zellij_utils::input::cli_assets::DESKTOP_WINDOW_ENV_KEY);
+                let in_desktop_terminal = host_terminal_env
+                    .contains_key(zellij_utils::input::cli_assets::DESKTOP_TERMINAL_ENV_KEY);
                 let switch_context = cli_assets.switch_context.clone().unwrap_or_default();
                 let mut initial_panes = cli_assets.initial_panes.clone();
-                let (config, layout) = cli_assets.load_config_and_layout();
+                let (config, mut layout) = cli_assets.load_config_and_layout();
+                layout.populate_plugin_aliases_in_swap_layouts(&config.plugins);
                 let layout_is_welcome_screen = cli_assets.layout
                     == Some(LayoutInfo::BuiltIn("welcome".to_owned()))
                     || config.options.default_layout == Some(PathBuf::from("welcome"));
@@ -3981,7 +4036,7 @@ pub fn start_server_impl(
                 } else {
                     onboarding_floating_pane(&Onboarding {
                         setup_wizard: should_launch_setup_wizard,
-                        in_desktop_window,
+                        in_desktop_terminal,
                         is_web_client,
                         show_release_notes: runtime_config_options.show_release_notes,
                         show_startup_tips: runtime_config_options.show_startup_tips,
@@ -4790,11 +4845,27 @@ pub fn start_server_impl(
                     session_data.font_families.insert(client_id, families);
                 }
             },
-            ServerInstruction::WindowSettingsChanged(client_id, settings) => {
+            ServerInstruction::AdoptSessionHistory(client_id, history) => {
+                let merged = adopt_client_history(
+                    &mut client_histories,
+                    &own_session_name,
+                    client_id,
+                    history,
+                );
+                if let Some(session_data) = session_data.read().unwrap().as_ref() {
+                    let _ = session_data.senders.send_to_screen(
+                        ScreenInstruction::UpdateClientSessionHistory {
+                            client_id,
+                            history: merged,
+                        },
+                    );
+                }
+            },
+            ServerInstruction::TerminalSettingsChanged(client_id, settings) => {
                 send_to_client!(
                     client_id,
                     os_input,
-                    ServerToClientMsg::WindowSettingsChanged { settings },
+                    ServerToClientMsg::TerminalSettingsChanged { settings },
                     session_state,
                     session_data
                 );
@@ -5434,6 +5505,7 @@ fn init_session(
 
     let default_mode = config.options.default_mode.unwrap_or_default();
     let default_keybinds: SharedKeybinds = Arc::new(config.keybinds.to_keybinds_vec());
+    let live_view_captures = crate::pane_mirror::SharedLiveViewCaptures::default();
     let applied_env = AppliedEnv::at_startup(config.env.inner());
 
     let pty_thread = thread::Builder::new()
@@ -5485,6 +5557,7 @@ fn init_session(
             let config = config.clone();
             let default_keybinds = default_keybinds.clone();
             let session_id = session_id.clone();
+            let live_view_captures = live_view_captures.clone();
             move || {
                 screen_thread_main(
                     screen_bus,
@@ -5495,6 +5568,7 @@ fn init_session(
                     layout,
                     default_keybinds,
                     session_id,
+                    live_view_captures,
                 )
                 .fatal();
             }
@@ -5672,9 +5746,10 @@ fn init_session(
         key_passthrough_clients: HashMap::new(),
         popup_clients: HashSet::new(),
         modal_popup_clients: HashSet::new(),
+        live_view_captures,
         terminal_command_submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         applied_env,
-        sent_window_settings: HashMap::new(),
+        sent_terminal_settings: HashMap::new(),
         font_families: HashMap::new(),
         live_sessions,
         config_file: ConfigFileState {
@@ -5703,7 +5778,7 @@ fn session_may_show_setup(
 
 struct Onboarding {
     setup_wizard: bool,
-    in_desktop_window: bool,
+    in_desktop_terminal: bool,
     is_web_client: bool,
     show_release_notes: Option<bool>,
     show_startup_tips: Option<bool>,
@@ -5713,8 +5788,8 @@ struct Onboarding {
 fn onboarding_floating_pane(onboarding: &Onboarding) -> Option<FloatingPaneLayout> {
     use zellij_utils::desktop_integration::{Flag, ReminderContext};
     let window_flag = |mut configuration: BTreeMap<String, String>| {
-        if onboarding.in_desktop_window {
-            configuration.insert("in_desktop_window".to_owned(), "true".to_owned());
+        if onboarding.in_desktop_terminal {
+            configuration.insert("in_desktop_terminal".to_owned(), "true".to_owned());
         }
         configuration
     };
@@ -5750,7 +5825,7 @@ fn onboarding_floating_pane(onboarding: &Onboarding) -> Option<FloatingPaneLayou
             )])),
         ));
     }
-    if onboarding.in_desktop_window && state.needs_welcome_card() {
+    if onboarding.in_desktop_terminal && state.needs_welcome_card() {
         let missing = state.missing_services.clone();
         let first_time = !state.has(Flag::WelcomeCardShown);
         let _ = zellij_utils::desktop_integration::update(|state| {
@@ -5772,7 +5847,7 @@ fn onboarding_floating_pane(onboarding: &Onboarding) -> Option<FloatingPaneLayou
         let reminders = ReminderContext {
             show_startup_tips: onboarding.show_startup_tips.unwrap_or(true),
             show_release_notes: onboarding.show_release_notes.unwrap_or(true),
-            inside_desktop_window: onboarding.in_desktop_window,
+            inside_desktop_terminal: onboarding.in_desktop_terminal,
             web_client: onboarding.is_web_client,
         };
         let mut configuration = BTreeMap::from([("is_startup_tip".to_owned(), "true".to_owned())]);
@@ -6113,6 +6188,18 @@ fn attach_switch_context(
 }
 
 #[inline(never)]
+fn adopt_client_history(
+    client_histories: &mut HashMap<ClientId, zellij_utils::session_history::SessionHistory>,
+    own_session_name: &str,
+    client_id: ClientId,
+    handed: zellij_utils::session_history::SessionHistory,
+) -> zellij_utils::session_history::SessionHistory {
+    let history = client_histories.entry(client_id).or_default();
+    history.adopt(handed, own_session_name);
+    history.clone()
+}
+
+#[inline(never)]
 fn report_attached_client_history(
     client_histories: &mut HashMap<ClientId, zellij_utils::session_history::SessionHistory>,
     senders: &ThreadSenders,
@@ -6427,6 +6514,71 @@ mod theme_file_tests {
         assert!(session_configuration
             .delete_theme_file(&1, "dracula")
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod adopted_history_tests {
+    use super::adopt_client_history;
+    use std::collections::HashMap;
+    use zellij_utils::session_history::{HistoryMove, SessionHistory};
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_handed_over_history_is_the_most_recent_and_toggling_returns_where_the_user_came_from() {
+        let mut client_histories = HashMap::new();
+        client_histories.insert(
+            7,
+            SessionHistory {
+                back: names(&["older", "s2"]),
+                forward: names(&["ahead"]),
+                last: Some("older".to_owned()),
+            },
+        );
+        let handed = SessionHistory {
+            back: names(&["far", "s1"]),
+            forward: vec![],
+            last: Some("s1".to_owned()),
+        };
+        let merged = adopt_client_history(&mut client_histories, "s2", 7, handed);
+        assert_eq!(merged.back, names(&["older", "far", "s1"]));
+        assert!(merged.forward.is_empty());
+        assert_eq!(merged.last.as_deref(), Some("s1"));
+        assert_eq!(client_histories.get(&7), Some(&merged));
+        let mut toggled = merged.clone();
+        assert_eq!(
+            toggled.apply(HistoryMove::Toggle, "s2"),
+            Some("s1".to_owned())
+        );
+        let mut walked = merged.clone();
+        assert_eq!(walked.apply(HistoryMove::Back, "s2"), Some("s1".to_owned()));
+        assert_eq!(
+            walked.apply(HistoryMove::Back, "s1"),
+            Some("far".to_owned())
+        );
+        assert_eq!(
+            walked.apply(HistoryMove::Back, "far"),
+            Some("older".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_client_with_no_history_of_its_own_takes_the_handed_over_one() {
+        let mut client_histories = HashMap::new();
+        let handed = SessionHistory {
+            back: names(&["s1"]),
+            forward: vec![],
+            last: Some("s1".to_owned()),
+        };
+        let merged = adopt_client_history(&mut client_histories, "s2", 3, handed.clone());
+        assert_eq!(merged, handed);
+        assert!(
+            adopt_client_history(&mut client_histories, "s2", 4, SessionHistory::default())
+                .is_empty()
+        );
     }
 }
 

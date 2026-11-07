@@ -202,7 +202,7 @@ pub fn zellij_server_listener(
                                 }
                             },
                             Some(ServerToClientMsg::Connected) => {},
-                            Some(ServerToClientMsg::WindowSettingsChanged { .. }) => {},
+                            Some(ServerToClientMsg::TerminalSettingsChanged { .. }) => {},
                             Some(ServerToClientMsg::CliPipeOutput { .. } ) => {},
                             Some(ServerToClientMsg::UnblockCliPipeInput { .. } ) => {},
                             Some(ServerToClientMsg::StartWebServer { .. } ) => {},
@@ -288,6 +288,8 @@ pub fn zellij_server_listener(
                             Some(ServerToClientMsg::HostProgramStatus { .. }) => {},
                             Some(ServerToClientMsg::SessionAttention { .. }) => {},
                             Some(ServerToClientMsg::SessionPreview { .. }) => {},
+                            Some(ServerToClientMsg::PaneMirror { .. }) => {},
+                            Some(ServerToClientMsg::PasteFromClipboard { .. }) => {},
                             Some(ServerToClientMsg::ForwardQueryToHost {
                                 token,
                                 query_bytes,
@@ -343,7 +345,10 @@ pub fn structured_client_declarations() -> Vec<ClientToServerMsg> {
             local_media: false,
         },
         ClientToServerMsg::SixelSupport { supported: true },
-        ClientToServerMsg::StructuredRenderSupport { supported: true },
+        ClientToServerMsg::StructuredRenderSupport {
+            supported: true,
+            row_shifts: false,
+        },
     ]
 }
 
@@ -425,7 +430,10 @@ mod tests {
                     local_media: false,
                 },
                 ClientToServerMsg::SixelSupport { supported: true },
-                ClientToServerMsg::StructuredRenderSupport { supported: true },
+                ClientToServerMsg::StructuredRenderSupport {
+                    supported: true,
+                    row_shifts: false
+                },
             ],
             "a remote structured client renders inline media itself and can read no file this \
              machine writes"

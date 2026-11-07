@@ -42,10 +42,12 @@ keybinds {
         bind "d" { NewPane "Down"; SwitchToMode "Locked"; }
         bind "r" { NewPane "Right"; SwitchToMode "Locked"; }
         bind "s" { NewPane "stacked"; SwitchToMode "Locked"; }
+        bind "Shift s" { ToggleStackListOrientation; SwitchToMode "Locked"; }
         bind "x" { CloseFocus; SwitchToMode "Locked"; }
         bind "f" { ToggleFocusFullscreen; SwitchToMode "Locked"; }
         bind "Shift f" { ToggleFocusNoUiFullscreen; SwitchToMode "Locked"; }
         bind "z" { TogglePaneFrames; SwitchToMode "Locked"; }
+        bind "Shift z" { ToggleBars; SwitchToMode "Locked"; }
         bind "w" { ToggleFloatingPanes; SwitchToMode "Locked"; }
         bind "e" { TogglePaneEmbedOrFloating; SwitchToMode "Locked"; }
         bind "c" { SwitchToMode "RenamePane"; PaneNameInput 0;}
@@ -148,6 +150,7 @@ keybinds {
     session {
         bind "o" { SwitchToMode "Normal"; }
         bind "d" { Detach; }
+        bind "i" { ToggleSessionCard; SwitchToMode "Locked"; }
         bind "r" { SwitchToMode "RenameSession"; SessionNameInput 0; }
         bind "]" { FocusHostSession; SwitchToMode "Locked"; }
         bind "[" { FocusGuestSession; SwitchToMode "Locked"; }
@@ -199,9 +202,6 @@ keybinds {
             };
             SwitchToMode "Locked"
         }
-    }
-    shared_except "renametab" "renamepane" "renamesession" "entersearch" {
-        bind "F9" { ToggleSessionCard; }
     }
     shared_except "locked" "renametab" "renamepane" "renamesession" {
         bind "{unlock}" { SwitchToMode "Locked"; }
@@ -255,6 +255,7 @@ mousebinds {
         bind "Triple Left" on="content" { Select; }
         bind "Double Left" on="frame" { ToggleFullscreen; }
         bind "{primary} Left" on="frame" { ResizePane; }
+        bind "{primary} Left" on="content" { DrawFloatingPane; }
         bind "{secondary} Left" { GroupToggle; }
         bind "{secondary} Right" { Ungroup; }
         bind "{secondary} Middle" { Ignore; }

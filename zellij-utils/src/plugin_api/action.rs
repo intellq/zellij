@@ -8,6 +8,7 @@ pub use super::generated_api::api::{
         Action as ProtobufAction,
         ActionName as ProtobufActionName,
         AreFloatingPanesVisiblePayload,
+        BarNamesPayload,
         BareKey as ProtobufBareKey,
         // New layout-related types
         CommandOrPlugin as ProtobufCommandOrPlugin,
@@ -340,6 +341,27 @@ impl TryFrom<ProtobufAction> for Action {
             Some(ProtobufActionName::TogglePaneFrames) => match protobuf_action.optional_payload {
                 Some(_) => Err("TogglePaneFrames should not have a payload"),
                 None => Ok(Action::TogglePaneFrames),
+            },
+            Some(ProtobufActionName::ToggleStackListOrientation) => {
+                match protobuf_action.optional_payload {
+                    Some(_) => Err("ToggleStackListOrientation should not have a payload"),
+                    None => Ok(Action::ToggleStackListOrientation),
+                }
+            },
+            Some(ProtobufActionName::ToggleStackListOrientationByPaneId) => {
+                match protobuf_action.optional_payload {
+                    Some(OptionalPayload::TargetPaneIdPayload(payload)) => {
+                        Ok(Action::ToggleStackListOrientationByPaneId {
+                            pane_id: payload
+                                .pane_id
+                                .ok_or(
+                                    "Missing pane id for Action::ToggleStackListOrientationByPaneId",
+                                )?
+                                .try_into()?,
+                        })
+                    },
+                    _ => Err("Wrong payload for Action::ToggleStackListOrientationByPaneId"),
+                }
             },
             Some(ProtobufActionName::SetPaneFrameStyle) => match protobuf_action.optional_payload {
                 Some(OptionalPayload::SetPaneFrameStylePayload(payload)) => {
@@ -756,10 +778,16 @@ impl TryFrom<ProtobufAction> for Action {
                 Some(_) => Err("ToggleTrayIcon should not have a payload"),
                 None => Ok(Action::ToggleTrayIcon),
             },
-            Some(ProtobufActionName::OpenSessionInWindow) => {
+            Some(ProtobufActionName::OpenSessionInTerminal) => {
                 match protobuf_action.optional_payload {
-                    Some(_) => Err("OpenSessionInWindow should not have a payload"),
-                    None => Ok(Action::OpenSessionInWindow),
+                    Some(_) => Err("OpenSessionInTerminal should not have a payload"),
+                    None => Ok(Action::OpenSessionInTerminal),
+                }
+            },
+            Some(ProtobufActionName::ToggleMirrorResize) => {
+                match protobuf_action.optional_payload {
+                    Some(_) => Err("ToggleMirrorResize should not have a payload"),
+                    None => Ok(Action::ToggleMirrorResize),
                 }
             },
             Some(ProtobufActionName::MarkPaneSeen) => match protobuf_action.optional_payload {
@@ -818,6 +846,48 @@ impl TryFrom<ProtobufAction> for Action {
                     })
                 },
                 _ => Err("Wrong payload for Action::WatchPaneByPaneId"),
+            },
+            Some(ProtobufActionName::ToggleBars) => match protobuf_action.optional_payload {
+                Some(OptionalPayload::BarNamesPayload(payload)) => Ok(Action::ToggleBars {
+                    bars: payload.bar_names,
+                }),
+                None => Ok(Action::ToggleBars { bars: vec![] }),
+                _ => Err("Wrong payload for Action::ToggleBars"),
+            },
+            Some(ProtobufActionName::HideBars) => match protobuf_action.optional_payload {
+                Some(OptionalPayload::BarNamesPayload(payload)) => Ok(Action::HideBars {
+                    bars: payload.bar_names,
+                }),
+                None => Ok(Action::HideBars { bars: vec![] }),
+                _ => Err("Wrong payload for Action::HideBars"),
+            },
+            Some(ProtobufActionName::ShowBars) => match protobuf_action.optional_payload {
+                Some(_) => Err("ShowBars should not have a payload"),
+                None => Ok(Action::ShowBars),
+            },
+            Some(ProtobufActionName::HideBarByPaneId) => match protobuf_action.optional_payload {
+                Some(OptionalPayload::TargetPaneIdPayload(payload)) => {
+                    Ok(Action::HideBarByPaneId {
+                        pane_id: payload
+                            .pane_id
+                            .ok_or("Missing pane id for Action::HideBarByPaneId")?
+                            .try_into()?,
+                    })
+                },
+                _ => Err("Wrong payload for Action::HideBarByPaneId"),
+            },
+            Some(ProtobufActionName::PasteFromClipboardByPaneId) => {
+                match protobuf_action.optional_payload {
+                    Some(OptionalPayload::TargetPaneIdPayload(payload)) => {
+                        Ok(Action::PasteFromClipboardByPaneId {
+                            pane_id: payload
+                                .pane_id
+                                .ok_or("Missing pane id for Action::PasteFromClipboardByPaneId")?
+                                .try_into()?,
+                        })
+                    },
+                    _ => Err("Wrong payload for Action::PasteFromClipboardByPaneId"),
+                }
             },
             Some(ProtobufActionName::MuteTabByTabId) => match protobuf_action.optional_payload {
                 Some(OptionalPayload::TargetTabIdPayload(payload)) => {
@@ -1742,6 +1812,16 @@ impl TryFrom<Action> for ProtobufAction {
                 name: ProtobufActionName::TogglePaneFrames as i32,
                 optional_payload: None,
             }),
+            Action::ToggleStackListOrientation => Ok(ProtobufAction {
+                name: ProtobufActionName::ToggleStackListOrientation as i32,
+                optional_payload: None,
+            }),
+            Action::ToggleStackListOrientationByPaneId { pane_id } => Ok(ProtobufAction {
+                name: ProtobufActionName::ToggleStackListOrientationByPaneId as i32,
+                optional_payload: Some(OptionalPayload::TargetPaneIdPayload(TargetPaneIdPayload {
+                    pane_id: Some(pane_id.try_into()?),
+                })),
+            }),
             Action::SetPaneFrameStyle(pane_frame_style) => Ok(ProtobufAction {
                 name: ProtobufActionName::SetPaneFrameStyle as i32,
                 optional_payload: Some(OptionalPayload::SetPaneFrameStylePayload(
@@ -2113,8 +2193,12 @@ impl TryFrom<Action> for ProtobufAction {
                 name: ProtobufActionName::ToggleTrayIcon as i32,
                 optional_payload: None,
             }),
-            Action::OpenSessionInWindow => Ok(ProtobufAction {
-                name: ProtobufActionName::OpenSessionInWindow as i32,
+            Action::OpenSessionInTerminal => Ok(ProtobufAction {
+                name: ProtobufActionName::OpenSessionInTerminal as i32,
+                optional_payload: None,
+            }),
+            Action::ToggleMirrorResize => Ok(ProtobufAction {
+                name: ProtobufActionName::ToggleMirrorResize as i32,
                 optional_payload: None,
             }),
             Action::MarkPaneSeen { session, pane_id } => Ok(ProtobufAction {
@@ -2150,6 +2234,34 @@ impl TryFrom<Action> for ProtobufAction {
             }),
             Action::WatchPaneByPaneId { pane_id } => Ok(ProtobufAction {
                 name: ProtobufActionName::WatchPaneByPaneId as i32,
+                optional_payload: Some(OptionalPayload::TargetPaneIdPayload(TargetPaneIdPayload {
+                    pane_id: Some(pane_id.try_into()?),
+                })),
+            }),
+            Action::ToggleBars { bars } => Ok(ProtobufAction {
+                name: ProtobufActionName::ToggleBars as i32,
+                optional_payload: Some(OptionalPayload::BarNamesPayload(BarNamesPayload {
+                    bar_names: bars,
+                })),
+            }),
+            Action::HideBars { bars } => Ok(ProtobufAction {
+                name: ProtobufActionName::HideBars as i32,
+                optional_payload: Some(OptionalPayload::BarNamesPayload(BarNamesPayload {
+                    bar_names: bars,
+                })),
+            }),
+            Action::ShowBars => Ok(ProtobufAction {
+                name: ProtobufActionName::ShowBars as i32,
+                optional_payload: None,
+            }),
+            Action::HideBarByPaneId { pane_id } => Ok(ProtobufAction {
+                name: ProtobufActionName::HideBarByPaneId as i32,
+                optional_payload: Some(OptionalPayload::TargetPaneIdPayload(TargetPaneIdPayload {
+                    pane_id: Some(pane_id.try_into()?),
+                })),
+            }),
+            Action::PasteFromClipboardByPaneId { pane_id } => Ok(ProtobufAction {
+                name: ProtobufActionName::PasteFromClipboardByPaneId as i32,
                 optional_payload: Some(OptionalPayload::TargetPaneIdPayload(TargetPaneIdPayload {
                     pane_id: Some(pane_id.try_into()?),
                 })),
@@ -2542,7 +2654,8 @@ impl TryFrom<Action> for ProtobufAction {
             | Action::SaveSession
             | Action::ListTabs { .. }
             | Action::CurrentTabInfo { .. }
-            | Action::SetPaneColor { .. } => Err("Unsupported action"),
+            | Action::SetPaneColor { .. }
+            | Action::SetResurrectCommand { .. } => Err("Unsupported action"),
         }
     }
 }
@@ -3645,6 +3758,10 @@ impl TryFrom<ProtobufTiledPaneLayout> for TiledPaneLayout {
             run_instructions_to_ignore,
             hide_floating_panes: protobuf.hide_floating_panes,
             pane_initial_contents: protobuf.pane_initial_contents,
+            stack_orientation: protobuf
+                .stack_orientation
+                .as_deref()
+                .and_then(|s| s.parse().ok()),
             default_fg: None,
             default_bg: None,
             border_style: protobuf.border_style.map(BorderStyleOverride::from),
@@ -3682,6 +3799,7 @@ impl TryFrom<TiledPaneLayout> for ProtobufTiledPaneLayout {
             hide_floating_panes: internal.hide_floating_panes,
             pane_initial_contents: internal.pane_initial_contents,
             border_style: internal.border_style.map(|b| b.into()),
+            stack_orientation: internal.stack_orientation.map(|d| d.to_string()),
         })
     }
 }
@@ -3916,6 +4034,34 @@ mod tests {
     }
 
     #[test]
+    fn bar_actions_round_trip_over_protobuf() {
+        for original in [
+            Action::ToggleBars { bars: vec![] },
+            Action::ToggleBars {
+                bars: vec!["status-bar".to_owned(), "tab-bar".to_owned()],
+            },
+            Action::HideBars {
+                bars: vec!["compact-bar".to_owned()],
+            },
+            Action::HideBars { bars: vec![] },
+            Action::ShowBars,
+            Action::HideBarByPaneId {
+                pane_id: PaneId::Plugin(7),
+            },
+            Action::PasteFromClipboardByPaneId {
+                pane_id: PaneId::Terminal(3),
+            },
+            Action::ToggleStackListOrientationByPaneId {
+                pane_id: PaneId::Terminal(4),
+            },
+        ] {
+            let protobuf: ProtobufAction = original.clone().try_into().unwrap();
+            let decoded: Action = protobuf.try_into().unwrap();
+            assert_eq!(original, decoded);
+        }
+    }
+
+    #[test]
     fn by_id_actions_keep_their_target_over_protobuf() {
         for original in by_id_actions() {
             let protobuf: ProtobufAction = original
@@ -3927,6 +4073,15 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{:?} did not decode: {}", original, e));
             assert_eq!(original, decoded);
         }
+    }
+
+    #[test]
+    fn toggle_mirror_resize_round_trips_over_protobuf() {
+        let protobuf: ProtobufAction = Action::ToggleMirrorResize.try_into().unwrap();
+        assert_eq!(protobuf.name, ProtobufActionName::ToggleMirrorResize as i32);
+        assert_eq!(protobuf.optional_payload, None);
+        let decoded: Action = protobuf.try_into().unwrap();
+        assert_eq!(decoded, Action::ToggleMirrorResize);
     }
 
     #[test]

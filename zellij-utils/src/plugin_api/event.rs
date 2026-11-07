@@ -29,19 +29,26 @@ pub use super::generated_api::api::{
         KeybindPresetSource as ProtobufKeybindPresetSource,
         KeybindPresetWithError as ProtobufKeybindPresetWithError, LayoutInfo as ProtobufLayoutInfo,
         LayoutMetadata as ProtobufLayoutMetadata, LayoutParsingError as ProtobufLayoutParsingError,
-        LayoutWithError as ProtobufLayoutWithError, ModeUpdatePayload as ProtobufModeUpdatePayload,
+        LayoutWithError as ProtobufLayoutWithError, LiveViewRelease as ProtobufLiveViewRelease,
+        LiveViewSize as ProtobufLiveViewSize,
+        LiveViewStateChangedPayload as ProtobufLiveViewStateChangedPayload,
+        MirrorClosedReason as ProtobufMirrorClosedReason, MirrorState as ProtobufMirrorState,
+        MirrorStateKind as ProtobufMirrorStateKind, ModeUpdatePayload as ProtobufModeUpdatePayload,
         NestedSessionEndReason as ProtobufNestedSessionEndReason,
         NestedSessionKeybindsError as ProtobufNestedSessionKeybindsError,
         NestedSessionKeybindsResponse as ProtobufNestedSessionKeybindsResponse,
         NestedSessionKeybindsResult as ProtobufNestedSessionKeybindsResult,
-        PaneContents as ProtobufPaneContents, PaneContentsEntry as ProtobufPaneContentsEntry,
-        PaneFrameStyle as ProtobufPaneFrameStyle, PaneId as ProtobufPaneId,
-        PaneInfo as ProtobufPaneInfo, PaneManifest as ProtobufPaneManifest,
-        PaneMetadata as ProtobufPaneMetadata,
+        PaneAddress as ProtobufPaneAddress, PaneContents as ProtobufPaneContents,
+        PaneContentsEntry as ProtobufPaneContentsEntry, PaneFrameStyle as ProtobufPaneFrameStyle,
+        PaneId as ProtobufPaneId, PaneInfo as ProtobufPaneInfo,
+        PaneManifest as ProtobufPaneManifest, PaneMetadata as ProtobufPaneMetadata,
         PaneRenderReportPayload as ProtobufPaneRenderReportPayload,
         PaneScrollbackResponse as ProtobufPaneScrollbackResponse, PaneType as ProtobufPaneType,
         PluginConfigurationChangedPayload as ProtobufPluginConfigurationChangedPayload,
-        PluginInfo as ProtobufPluginInfo, PromptResultPayload as ProtobufPromptResultPayload,
+        PluginInfo as ProtobufPluginInfo,
+        PluginSettingsEntriesPayload as ProtobufPluginSettingsEntriesPayload,
+        PluginSettingsEntry as ProtobufPluginSettingsEntry,
+        PromptResultPayload as ProtobufPromptResultPayload,
         ResurrectableSession as ProtobufResurrectableSession, SelectedText as ProtobufSelectedText,
         SessionManifest as ProtobufSessionManifest,
         SoftKeyboardVisibilityChangedPayload as ProtobufSoftKeyboardVisibilityChangedPayload,
@@ -61,14 +68,16 @@ pub use super::generated_api::api::{
 use crate::data::{
     ClickedPaneAction, ClickedTabAction, ClientId, ClientInfo, ContextMenuAction,
     ContextMenuContext, ContextMenuEntry, ContextMenuKind, CopyDestination, Direction, Event,
-    EventType, FileMetadata, HostTerminalThemeMode, InputMode, KeyModifier, KeyWithModifier,
-    KeybindPresetInfo, KeybindPresetSource, KeybindPresetWithError, KeybindsVec, LayoutInfo,
-    LayoutMetadata, ModeInfo, Mouse, NestedSessionEndReason, NestedSessionKeybinds,
+    EventType, FileMetadata, HiddenBars, HostTerminalThemeMode, InputMode, KeyModifier,
+    KeyWithModifier, KeybindPresetInfo, KeybindPresetSource, KeybindPresetWithError, KeybindsVec,
+    LayoutInfo, LayoutMetadata, ModeInfo, Mouse, NestedSessionEndReason, NestedSessionKeybinds,
     NestedSessionKeybindsError, NestedSessionKeybindsResponse, PaneContents, PaneId, PaneInfo,
     PaneManifest, PaneMetadata, PaneScrollbackResponse, PermissionStatus, PluginCapabilities,
-    PluginInfo, SelectedText, SessionInfo, SettingKey, Style, StyledText, TabInfo, TabMetadata,
-    WebServerStatus, WebSharing,
+    PluginInfo, PluginSettingsEntry, SelectedText, SessionInfo, SettingKey, Style, StyledText,
+    TabInfo, TabMetadata, WebServerStatus, WebSharing,
 };
+#[allow(hidden_glob_reexports)]
+use crate::data::{HostId, LiveViewRelease, MirrorClosedReason, MirrorState, PaneAddress};
 
 use crate::errors::prelude::*;
 use crate::input::actions::Action;
@@ -225,6 +234,21 @@ fn initial_keybinds_from_protobuf_bytes(bytes: &[u8]) -> Option<Result<Event, &'
         }
     }
     Some(Ok(Event::InitialKeybinds(keybinds)))
+}
+
+pub fn plugin_event_from_protobuf_bytes(
+    bytes: &[u8],
+) -> Option<(Event, std::collections::BTreeSet<KeyModifier>)> {
+    use prost::Message;
+    let protobuf_event = ProtobufEvent::decode(bytes).ok()?;
+    let modifiers = mouse_modifiers(&protobuf_event);
+    match Event::try_from(protobuf_event) {
+        Ok(event) => Some((event, modifiers)),
+        Err(e) => {
+            eprintln!("Skipping an event this plugin cannot read: {}", e);
+            None
+        },
+    }
 }
 
 pub fn event_from_protobuf_bytes(bytes: &[u8]) -> Result<Event, &'static str> {
@@ -702,6 +726,43 @@ impl TryFrom<ProtobufEvent> for Event {
                 },
                 _ => Err("Malformed payload for the DesktopIntegration Event"),
             },
+            Some(ProtobufEventType::PluginSettingsEntries) => match protobuf_event.payload {
+                Some(ProtobufEventPayload::PluginSettingsEntriesPayload(payload)) => {
+                    Ok(Event::PluginSettingsEntries(
+                        payload
+                            .entries
+                            .into_iter()
+                            .map(|entry| PluginSettingsEntry {
+                                plugin_id: entry.plugin_id,
+                                title: entry.title,
+                            })
+                            .collect(),
+                    ))
+                },
+                _ => Err("Malformed payload for the PluginSettingsEntries Event"),
+            },
+            Some(ProtobufEventType::LiveViewStateChanged) => match protobuf_event.payload {
+                Some(ProtobufEventPayload::LiveViewStateChangedPayload(payload)) => {
+                    Ok(Event::LiveViewStateChanged {
+                        target: payload.target.map(pane_address_from_protobuf).transpose()?,
+                        state: mirror_state_from_protobuf(payload.state),
+                        input_captured: payload.input_captured,
+                        input_released_by: payload
+                            .input_released_by
+                            .map(live_view_release_from_protobuf)
+                            .transpose()?,
+                        resize_allowed: payload.resize_allowed,
+                        view_only: payload.view_only,
+                        pinned: payload.pinned,
+                        source_size: payload.source_size.map(|size| crate::pane_size::Size {
+                            cols: size.cols as usize,
+                            rows: size.rows as usize,
+                        }),
+                        release_key: payload.release_key,
+                    })
+                },
+                _ => Err("Malformed payload for the LiveViewStateChanged Event"),
+            },
             Some(ProtobufEventType::PaneAttentionChanged) => match protobuf_event.payload {
                 Some(ProtobufEventPayload::PaneAttentionChangedPayload(payload)) => {
                     let pane_id: PaneId = payload
@@ -909,6 +970,7 @@ impl TryFrom<ProtobufEvent> for Event {
                             line: payload.line as usize,
                             column: payload.column as usize,
                             client_id: payload.client_id as ClientId,
+                            paste_shortcut: payload.paste_shortcut,
                         },
                         entries,
                     ))
@@ -1505,6 +1567,50 @@ impl TryFrom<Event> for ProtobufEvent {
                 name: ProtobufEventType::DesktopIntegration as i32,
                 payload: Some(event::Payload::DesktopIntegrationPayload(payload)),
             }),
+            Event::PluginSettingsEntries(entries) => Ok(ProtobufEvent {
+                name: ProtobufEventType::PluginSettingsEntries as i32,
+                payload: Some(event::Payload::PluginSettingsEntriesPayload(
+                    ProtobufPluginSettingsEntriesPayload {
+                        entries: entries
+                            .into_iter()
+                            .map(|entry| ProtobufPluginSettingsEntry {
+                                plugin_id: entry.plugin_id,
+                                title: entry.title,
+                            })
+                            .collect(),
+                    },
+                )),
+            }),
+            Event::LiveViewStateChanged {
+                target,
+                state,
+                input_captured,
+                input_released_by,
+                resize_allowed,
+                view_only,
+                pinned,
+                source_size,
+                release_key,
+            } => Ok(ProtobufEvent {
+                name: ProtobufEventType::LiveViewStateChanged as i32,
+                payload: Some(event::Payload::LiveViewStateChangedPayload(
+                    ProtobufLiveViewStateChangedPayload {
+                        target: target.map(pane_address_to_protobuf).transpose()?,
+                        state: Some(mirror_state_to_protobuf(state)),
+                        input_captured,
+                        input_released_by: input_released_by
+                            .map(|release| live_view_release_to_protobuf(release) as i32),
+                        resize_allowed,
+                        view_only,
+                        pinned,
+                        source_size: source_size.map(|size| ProtobufLiveViewSize {
+                            cols: size.cols.min(u32::MAX as usize) as u32,
+                            rows: size.rows.min(u32::MAX as usize) as u32,
+                        }),
+                        release_key,
+                    },
+                )),
+            }),
             Event::PaneAttentionChanged(pane_id, attention) => {
                 let protobuf_pane_id: ProtobufPaneId = pane_id.try_into()?;
                 Ok(ProtobufEvent {
@@ -1787,6 +1893,7 @@ impl TryFrom<Event> for ProtobufEvent {
                             column: context.column as u32,
                             client_id: context.client_id as u32,
                             entries: protobuf_entries,
+                            paste_shortcut: context.paste_shortcut,
                         },
                     )),
                 })
@@ -2696,6 +2803,7 @@ impl TryFrom<ProtobufModeUpdatePayload> for ModeInfo {
             session_ascended,
             nested_descend_keys,
             remote_client: protobuf_mode_update_payload.remote_client,
+            hidden_bars: HiddenBars::from_names(&protobuf_mode_update_payload.hidden_bars),
         };
         Ok(mode_info)
     }
@@ -2739,6 +2847,7 @@ impl TryFrom<ModeInfo> for ProtobufModeUpdatePayload {
             .map(|key| key.to_kdl())
             .collect();
         let remote_client = mode_info.remote_client;
+        let hidden_bars = mode_info.hidden_bars.names();
         let protobuf_input_mode_keybinds = keybinds_to_protobuf(mode_info.keybinds);
         Ok(ProtobufModeUpdatePayload {
             current_mode: current_mode as i32,
@@ -2764,6 +2873,7 @@ impl TryFrom<ModeInfo> for ProtobufModeUpdatePayload {
             session_ascended,
             nested_descend_keys,
             remote_client,
+            hidden_bars,
         })
     }
 }
@@ -2848,6 +2958,8 @@ impl TryFrom<ProtobufEventType> for EventType {
             ProtobufEventType::GlobalAttentionUpdate => EventType::GlobalAttentionUpdate,
             ProtobufEventType::SessionHistoryUpdate => EventType::SessionHistoryUpdate,
             ProtobufEventType::DesktopIntegration => EventType::DesktopIntegration,
+            ProtobufEventType::PluginSettingsEntries => EventType::PluginSettingsEntries,
+            ProtobufEventType::LiveViewStateChanged => EventType::LiveViewStateChanged,
             ProtobufEventType::CommandChanged => EventType::CommandChanged,
             ProtobufEventType::AvailableLayoutInfo => EventType::AvailableLayoutInfo,
             ProtobufEventType::PluginConfigurationChanged => EventType::PluginConfigurationChanged,
@@ -2926,6 +3038,8 @@ impl TryFrom<EventType> for ProtobufEventType {
             EventType::GlobalAttentionUpdate => ProtobufEventType::GlobalAttentionUpdate,
             EventType::SessionHistoryUpdate => ProtobufEventType::SessionHistoryUpdate,
             EventType::DesktopIntegration => ProtobufEventType::DesktopIntegration,
+            EventType::PluginSettingsEntries => ProtobufEventType::PluginSettingsEntries,
+            EventType::LiveViewStateChanged => ProtobufEventType::LiveViewStateChanged,
             EventType::CommandChanged => ProtobufEventType::CommandChanged,
             EventType::AvailableLayoutInfo => ProtobufEventType::AvailableLayoutInfo,
             EventType::PluginConfigurationChanged => ProtobufEventType::PluginConfigurationChanged,
@@ -3171,6 +3285,7 @@ fn serialize_mode_update_event_with_non_default_values() {
             KeyWithModifier::new(BareKey::Down),
         ],
         remote_client: Some("over SSH from 192.168.1.5".to_owned()),
+        hidden_bars: HiddenBars::from_names(&["tab-bar"]),
     });
     let protobuf_event: ProtobufEvent = mode_update_event.clone().try_into().unwrap();
     let serialized_protobuf_event = protobuf_event.encode_to_vec();
@@ -4485,6 +4600,13 @@ impl TryFrom<ProtobufContextMenuAction> for ContextMenuAction {
                         ClickedPaneAction::ToggleIgnoreOutput
                     },
                     Ok(ProtobufClickedPaneAction::ToggleWatch) => ClickedPaneAction::ToggleWatch,
+                    Ok(ProtobufClickedPaneAction::HideBar) => ClickedPaneAction::HideBar,
+                    Ok(ProtobufClickedPaneAction::PasteFromClipboard) => {
+                        ClickedPaneAction::PasteFromClipboard
+                    },
+                    Ok(ProtobufClickedPaneAction::ToggleStackListOrientation) => {
+                        ClickedPaneAction::ToggleStackListOrientation
+                    },
                     Err(_) => return Err("Unknown clicked pane action in a context menu entry"),
                 };
                 Ok(ContextMenuAction::ClickedPane(action))
@@ -4536,6 +4658,13 @@ impl TryFrom<ContextMenuAction> for ProtobufContextMenuAction {
                         ProtobufClickedPaneAction::ToggleIgnoreOutput
                     },
                     ClickedPaneAction::ToggleWatch => ProtobufClickedPaneAction::ToggleWatch,
+                    ClickedPaneAction::HideBar => ProtobufClickedPaneAction::HideBar,
+                    ClickedPaneAction::PasteFromClipboard => {
+                        ProtobufClickedPaneAction::PasteFromClipboard
+                    },
+                    ClickedPaneAction::ToggleStackListOrientation => {
+                        ProtobufClickedPaneAction::ToggleStackListOrientation
+                    },
                 };
                 ProtobufContextMenuActionKind::ClickedPane(action as i32)
             },
@@ -4666,6 +4795,7 @@ mod context_menu_tests {
             line: 2,
             column: 7,
             client_id: 1,
+            paste_shortcut: Some("Ctrl Shift v".to_owned()),
         };
         let entries = vec![
             ContextMenuEntry::item(
@@ -4693,6 +4823,7 @@ mod context_menu_tests {
             line: 3,
             column: 4,
             client_id: 1,
+            paste_shortcut: None,
         };
         let entries = vec![ContextMenuEntry::Item {
             label: "Watch this pane".to_owned(),
@@ -5211,5 +5342,297 @@ mod session_suggestion_conversions {
                 error: None,
             }));
         }
+    }
+}
+
+pub(crate) fn pane_address_to_protobuf(
+    address: PaneAddress,
+) -> Result<ProtobufPaneAddress, &'static str> {
+    Ok(ProtobufPaneAddress {
+        host: address.host.map(|host| host.0),
+        session: address.session,
+        pane_id: Some(address.pane_id.try_into()?),
+    })
+}
+
+pub(crate) fn pane_address_from_protobuf(
+    address: ProtobufPaneAddress,
+) -> Result<PaneAddress, &'static str> {
+    Ok(PaneAddress {
+        host: address.host.map(HostId),
+        session: address.session,
+        pane_id: address
+            .pane_id
+            .ok_or("PaneAddress without a pane id")?
+            .try_into()?,
+    })
+}
+
+fn mirror_closed_reason_to_protobuf(reason: MirrorClosedReason) -> ProtobufMirrorClosedReason {
+    match reason {
+        MirrorClosedReason::PaneClosed => ProtobufMirrorClosedReason::MirrorPaneClosed,
+        MirrorClosedReason::PaneNotFound => ProtobufMirrorClosedReason::MirrorPaneNotFound,
+        MirrorClosedReason::SessionEnding => ProtobufMirrorClosedReason::MirrorSessionEnding,
+        MirrorClosedReason::Rejected => ProtobufMirrorClosedReason::MirrorRejected,
+        MirrorClosedReason::VersionMismatch => ProtobufMirrorClosedReason::MirrorVersionMismatch,
+        MirrorClosedReason::UnsupportedHost => ProtobufMirrorClosedReason::MirrorUnsupportedHost,
+        MirrorClosedReason::ConnectionFailed => ProtobufMirrorClosedReason::MirrorConnectionFailed,
+        MirrorClosedReason::ConnectionLost => ProtobufMirrorClosedReason::MirrorConnectionLost,
+        MirrorClosedReason::ProtocolError => ProtobufMirrorClosedReason::MirrorProtocolError,
+        MirrorClosedReason::ContainsViewer => ProtobufMirrorClosedReason::MirrorContainsViewer,
+    }
+}
+
+fn mirror_closed_reason_from_protobuf(value: Option<i32>) -> MirrorClosedReason {
+    match value.and_then(|value| ProtobufMirrorClosedReason::try_from(value).ok()) {
+        Some(ProtobufMirrorClosedReason::MirrorPaneClosed) => MirrorClosedReason::PaneClosed,
+        Some(ProtobufMirrorClosedReason::MirrorPaneNotFound) => MirrorClosedReason::PaneNotFound,
+        Some(ProtobufMirrorClosedReason::MirrorSessionEnding) => MirrorClosedReason::SessionEnding,
+        Some(ProtobufMirrorClosedReason::MirrorVersionMismatch) => {
+            MirrorClosedReason::VersionMismatch
+        },
+        Some(ProtobufMirrorClosedReason::MirrorUnsupportedHost) => {
+            MirrorClosedReason::UnsupportedHost
+        },
+        Some(ProtobufMirrorClosedReason::MirrorConnectionFailed) => {
+            MirrorClosedReason::ConnectionFailed
+        },
+        Some(ProtobufMirrorClosedReason::MirrorConnectionLost) => {
+            MirrorClosedReason::ConnectionLost
+        },
+        Some(ProtobufMirrorClosedReason::MirrorProtocolError) => MirrorClosedReason::ProtocolError,
+        Some(ProtobufMirrorClosedReason::MirrorContainsViewer) => {
+            MirrorClosedReason::ContainsViewer
+        },
+        Some(ProtobufMirrorClosedReason::MirrorRejected) | None => MirrorClosedReason::Rejected,
+    }
+}
+
+fn mirror_state_to_protobuf(state: MirrorState) -> ProtobufMirrorState {
+    match state {
+        MirrorState::NoTarget => ProtobufMirrorState {
+            kind: ProtobufMirrorStateKind::MirrorNoTarget as i32,
+            closed_reason: None,
+        },
+        MirrorState::Connecting => ProtobufMirrorState {
+            kind: ProtobufMirrorStateKind::MirrorConnecting as i32,
+            closed_reason: None,
+        },
+        MirrorState::Live => ProtobufMirrorState {
+            kind: ProtobufMirrorStateKind::MirrorLive as i32,
+            closed_reason: None,
+        },
+        MirrorState::Closed(reason) => ProtobufMirrorState {
+            kind: ProtobufMirrorStateKind::MirrorClosed as i32,
+            closed_reason: Some(mirror_closed_reason_to_protobuf(reason) as i32),
+        },
+    }
+}
+
+fn mirror_state_from_protobuf(state: Option<ProtobufMirrorState>) -> MirrorState {
+    let Some(state) = state else {
+        return MirrorState::NoTarget;
+    };
+    match ProtobufMirrorStateKind::try_from(state.kind).ok() {
+        Some(ProtobufMirrorStateKind::MirrorConnecting) => MirrorState::Connecting,
+        Some(ProtobufMirrorStateKind::MirrorLive) => MirrorState::Live,
+        Some(ProtobufMirrorStateKind::MirrorClosed) => {
+            MirrorState::Closed(mirror_closed_reason_from_protobuf(state.closed_reason))
+        },
+        Some(ProtobufMirrorStateKind::MirrorNoTarget) | None => MirrorState::NoTarget,
+    }
+}
+
+fn live_view_release_to_protobuf(release: LiveViewRelease) -> ProtobufLiveViewRelease {
+    match release {
+        LiveViewRelease::Key => ProtobufLiveViewRelease::Key,
+        LiveViewRelease::ClickOutside => ProtobufLiveViewRelease::ClickOutside,
+        LiveViewRelease::FocusLost => ProtobufLiveViewRelease::FocusLost,
+        LiveViewRelease::Plugin => ProtobufLiveViewRelease::Plugin,
+        LiveViewRelease::Cleared => ProtobufLiveViewRelease::Cleared,
+        LiveViewRelease::NotAllowed => ProtobufLiveViewRelease::NotAllowed,
+    }
+}
+
+fn live_view_release_from_protobuf(value: i32) -> Result<LiveViewRelease, &'static str> {
+    match ProtobufLiveViewRelease::try_from(value) {
+        Ok(ProtobufLiveViewRelease::Key) => Ok(LiveViewRelease::Key),
+        Ok(ProtobufLiveViewRelease::ClickOutside) => Ok(LiveViewRelease::ClickOutside),
+        Ok(ProtobufLiveViewRelease::FocusLost) => Ok(LiveViewRelease::FocusLost),
+        Ok(ProtobufLiveViewRelease::Plugin) => Ok(LiveViewRelease::Plugin),
+        Ok(ProtobufLiveViewRelease::Cleared) => Ok(LiveViewRelease::Cleared),
+        Ok(ProtobufLiveViewRelease::NotAllowed) => Ok(LiveViewRelease::NotAllowed),
+        Err(_) => Err("Unknown live view release reason"),
+    }
+}
+
+#[cfg(test)]
+mod live_view_event_tests {
+    use super::*;
+
+    #[test]
+    fn live_view_state_changes_survive_the_plugin_boundary() {
+        let states = vec![
+            MirrorState::NoTarget,
+            MirrorState::Connecting,
+            MirrorState::Live,
+            MirrorState::Closed(MirrorClosedReason::PaneClosed),
+            MirrorState::Closed(MirrorClosedReason::PaneNotFound),
+            MirrorState::Closed(MirrorClosedReason::SessionEnding),
+            MirrorState::Closed(MirrorClosedReason::Rejected),
+            MirrorState::Closed(MirrorClosedReason::VersionMismatch),
+            MirrorState::Closed(MirrorClosedReason::UnsupportedHost),
+            MirrorState::Closed(MirrorClosedReason::ConnectionFailed),
+            MirrorState::Closed(MirrorClosedReason::ConnectionLost),
+            MirrorState::Closed(MirrorClosedReason::ProtocolError),
+        ];
+        let releases = [
+            None,
+            Some(LiveViewRelease::Key),
+            Some(LiveViewRelease::ClickOutside),
+            Some(LiveViewRelease::FocusLost),
+            Some(LiveViewRelease::Plugin),
+            Some(LiveViewRelease::Cleared),
+            Some(LiveViewRelease::NotAllowed),
+        ];
+        for state in states {
+            for target in [
+                None,
+                Some(PaneAddress::local("api", PaneId::Terminal(3))),
+                Some(PaneAddress {
+                    host: Some(HostId("laptop".to_owned())),
+                    session: "remote".to_owned(),
+                    pane_id: PaneId::Terminal(1),
+                }),
+            ] {
+                for input_released_by in releases {
+                    for (input_captured, resize_allowed, view_only, pinned, source_size) in [
+                        (false, false, false, false, None),
+                        (
+                            true,
+                            true,
+                            false,
+                            true,
+                            Some(crate::pane_size::Size { cols: 80, rows: 24 }),
+                        ),
+                        (
+                            false,
+                            false,
+                            true,
+                            false,
+                            Some(crate::pane_size::Size { cols: 1, rows: 1 }),
+                        ),
+                    ] {
+                        let event = Event::LiveViewStateChanged {
+                            target: target.clone(),
+                            state,
+                            input_captured,
+                            input_released_by,
+                            resize_allowed,
+                            view_only,
+                            pinned,
+                            source_size,
+                            release_key: String::from("Ctrl Alt Home"),
+                        };
+                        let protobuf: ProtobufEvent = event.clone().try_into().unwrap();
+                        let decoded: Event = protobuf.try_into().unwrap();
+                        assert_eq!(decoded, event);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_event_type_of_live_view_changes_survives_the_plugin_boundary() {
+        let protobuf: ProtobufEventType = EventType::LiveViewStateChanged.try_into().unwrap();
+        let decoded: EventType = protobuf.try_into().unwrap();
+        assert_eq!(decoded, EventType::LiveViewStateChanged);
+    }
+
+    #[test]
+    fn the_numbers_of_the_removed_mirror_event_stay_reserved() {
+        let proto = include_str!("event.proto");
+        assert!(proto.contains("reserved 43, 70;"));
+        assert!(proto.contains("reserved 37, 62;"));
+        assert!(proto.contains("reserved 31;"));
+        assert!(!proto.contains("MirrorStateChanged"));
+        assert!(!proto.contains("MirrorPaneInfo"));
+        assert_ne!(ProtobufEventType::LiveViewStateChanged as i32, 70);
+    }
+}
+
+#[cfg(test)]
+mod plugin_settings_entries_tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn plugin_settings_entries_round_trip() {
+        for event in [
+            Event::PluginSettingsEntries(vec![]),
+            Event::PluginSettingsEntries(vec![
+                PluginSettingsEntry {
+                    plugin_id: 3,
+                    title: "Status bar".to_owned(),
+                },
+                PluginSettingsEntry {
+                    plugin_id: 7,
+                    title: "Clock".to_owned(),
+                },
+            ]),
+        ] {
+            let protobuf = ProtobufEvent::try_from(event.clone()).unwrap();
+            let decoded: ProtobufEvent =
+                Message::decode(protobuf.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(Event::try_from(decoded).unwrap(), event);
+        }
+        let protobuf: ProtobufEventType = EventType::PluginSettingsEntries.try_into().unwrap();
+        assert_eq!(
+            EventType::try_from(protobuf).unwrap(),
+            EventType::PluginSettingsEntries
+        );
+    }
+}
+
+#[cfg(test)]
+mod unreadable_event_tests {
+    use super::*;
+    use crate::data::{InputMode, ModeInfo, Mouse};
+    use prost::Message;
+
+    #[test]
+    fn a_plugin_skips_an_event_it_cannot_read_instead_of_failing() {
+        let mut protobuf_event = ProtobufEvent::try_from(Event::ModeUpdate(ModeInfo {
+            mode: InputMode::Locked,
+            ..Default::default()
+        }))
+        .unwrap();
+        if let Some(event::Payload::ModeUpdatePayload(payload)) = protobuf_event.payload.as_mut() {
+            payload.current_mode = 999;
+        }
+        assert!(plugin_event_from_protobuf_bytes(&protobuf_event.encode_to_vec()).is_none());
+        let unknown_event = ProtobufEvent {
+            name: 999,
+            payload: None,
+        };
+        assert!(plugin_event_from_protobuf_bytes(&unknown_event.encode_to_vec()).is_none());
+        assert!(plugin_event_from_protobuf_bytes(b"\xff\xff\xff").is_none());
+    }
+
+    #[test]
+    fn a_plugin_still_reads_events_it_knows_with_their_mouse_modifiers() {
+        let protobuf_event = ProtobufEvent::try_from(Event::MouseWithModifiers(
+            Mouse::LeftClick(1, 2),
+            std::collections::BTreeSet::from([KeyModifier::Ctrl]),
+        ))
+        .unwrap();
+        let (event, modifiers) =
+            plugin_event_from_protobuf_bytes(&protobuf_event.encode_to_vec()).unwrap();
+        assert_eq!(event, Event::Mouse(Mouse::LeftClick(1, 2)));
+        assert_eq!(
+            modifiers,
+            std::collections::BTreeSet::from([KeyModifier::Ctrl])
+        );
     }
 }

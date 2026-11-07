@@ -41,13 +41,16 @@ use crate::route::NotificationEnd;
 use crate::SharedKeybinds;
 
 mod attention;
+mod hidden_bars;
+mod live_view;
+mod mirror;
 mod popups;
 
 use log::{debug, warn};
 use zellij_utils::data::{
     BorderStyle, BorderStyleOverride, CommandOrPlugin, ContextMenuContext, ContextMenuEntry,
     ContextMenuTarget, Direction, EventType, FloatingPaneCoordinates, GetFocusedPaneInfoResponse,
-    HostTerminalThemeMode, KeyWithModifier, KeybindsVec, LayoutInfo, LayoutWithError,
+    HiddenBars, HostTerminalThemeMode, KeyWithModifier, KeybindsVec, LayoutInfo, LayoutWithError,
     ListPanesResponse, ListTabsResponse, NestedSessionEndReason, NestedSessionKeybinds,
     NestedSessionKeybindsError, NestedSessionKeybindsResponse, NewPanePlacement, PaneContents,
     PaneInfo, PaneListEntry, PaneManifest, PaneRenderReport, PaneScrollbackResponse,
@@ -64,7 +67,7 @@ use zellij_utils::input::mouse::{MouseEvent, MouseEventType};
 use zellij_utils::input::mousebinds::Mousebinds;
 use zellij_utils::input::options::{
     Clipboard, HostNotificationProtocol, NestedSessionHandling, PaneFrameStyle,
-    DEFAULT_WORD_SEPARATORS,
+    StackListOrientation, DEFAULT_WORD_SEPARATORS,
 };
 use zellij_utils::ipc::{
     ExitReason, MobileActivePanePayload, MobilePanePayload, MobileSessionPayload,
@@ -432,6 +435,7 @@ pub enum ScreenInstruction {
     MovePaneRight(ClientId, Option<NotificationEnd>),
     MovePaneLeft(ClientId, Option<NotificationEnd>),
     Exit,
+    SessionEnding,
     ClearScreen(ClientId, Option<NotificationEnd>),
     DumpScreen(
         Option<String>,
@@ -489,6 +493,8 @@ pub enum ScreenInstruction {
     ToggleActiveTerminalFullscreen(ClientId, Option<NotificationEnd>),
     ToggleActiveTerminalNoUiFullscreen(ClientId, Option<NotificationEnd>),
     TogglePaneFrames(Option<NotificationEnd>),
+    ToggleStackListOrientation(ClientId, Option<NotificationEnd>),
+    ToggleStackListOrientationWithPaneId(PaneId, Option<NotificationEnd>),
     SetPaneFrameStyle(PaneFrameStyle, Option<NotificationEnd>),
     SetSelectable(PaneId, bool),
     ShowPluginCursor(u32, ClientId, Option<(usize, usize)>),
@@ -583,6 +589,16 @@ pub enum ScreenInstruction {
     SetStructuredRenderSupport {
         client_id: ClientId,
         supported: bool,
+        row_shifts: bool,
+    },
+    SetClipboardPasteSupport {
+        client_id: ClientId,
+        supported: bool,
+        shortcut: Option<String>,
+    },
+    PasteFromClipboard {
+        client_id: ClientId,
+        pane_id: zellij_utils::data::PaneId,
     },
     RenderFrameAck {
         client_id: ClientId,
@@ -601,6 +617,9 @@ pub enum ScreenInstruction {
         message: NestedSessionMessage,
     },
     NestedGuestPingTick {
+        pane_id: PaneId,
+    },
+    PromptReturnedInPane {
         pane_id: PaneId,
     },
     NestedSessionMessageFromHost {
@@ -766,7 +785,7 @@ pub enum ScreenInstruction {
         Option<NotificationEnd>, // completion signal
     ),
     UpdatePluginLoadingStage(u32, LoadingIndication), // u32 - plugin_id
-    StartPluginLoadingIndication(u32, LoadingIndication), // u32 - plugin_id
+    StartPluginLoadingIndication(u32, LoadingIndication, Option<ClientId>), // u32 - plugin_id
     ProgressPluginLoadingOffset(u32),                 // u32 - plugin id
     RequestStateUpdateForPlugins,
     LaunchOrFocusPlugin(
@@ -917,6 +936,7 @@ pub enum ScreenInstruction {
         fit: bool,
     },
     TogglePaneEmbedOrEjectForPaneId(PaneId),
+    MovePaneBetweenLayersForPaneId(PaneId, Option<ClientId>),
     CloseTabWithIndex(usize),
     BreakPanesToNewTab {
         pane_ids: Vec<PaneId>,
@@ -983,6 +1003,12 @@ pub enum ScreenInstruction {
     },
     ShowSwapLayoutNotification(ClientId),
     SetSwapLayoutNotification(bool),
+    ToggleBars(Vec<String>, ClientId, Option<NotificationEnd>),
+    HideBars(Vec<String>, ClientId, Option<NotificationEnd>),
+    ShowBars(ClientId, Option<NotificationEnd>),
+    HideBarByPaneId(PaneId, ClientId, Option<NotificationEnd>),
+    SetHiddenBarsNotification(bool),
+    SetModeHintsWhenBarsHidden(bool),
     SetGraphemeClusters(bool),
     GetSessionPreview {
         tab_index: Option<usize>,
@@ -1039,7 +1065,7 @@ pub enum ScreenInstruction {
         tab_id: usize,
         run_plugin_or_alias: RunPluginOrAlias,
         placement: crate::tab::PopupPlacement,
-        kind: crate::tab::PopupKind,
+        behavior: crate::tab::PopupBehavior,
         width: usize,
         height: usize,
         anchor_pane: Option<PaneId>,
@@ -1050,6 +1076,8 @@ pub enum ScreenInstruction {
         caller_pane_id: Option<PaneId>,
         placement: zellij_utils::data::PipePopupPlacement,
         focused: bool,
+        capture_all_keys: bool,
+        outside_click: zellij_utils::data::OutsideClick,
     },
     OpenPromptPopup {
         caller: crate::plugins::PromptCaller,
@@ -1059,7 +1087,7 @@ pub enum ScreenInstruction {
         placement: Option<zellij_utils::prompt::PromptPlacement>,
         focused: bool,
         capture_all_keys: bool,
-        closes_on_outside_click: bool,
+        outside_click: zellij_utils::data::OutsideClick,
     },
     CloseTopPopup(ClientId),
     ScrollPopup(ClientId, crate::route::PopupScroll),
@@ -1105,6 +1133,57 @@ pub enum ScreenInstruction {
     NotifyPaneClosedToSubscribers {
         pane_id: zellij_utils::data::PaneId,
     },
+    MirrorAttach {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+        attach: zellij_utils::pane_mirror::MirrorAttach,
+        outbox: crate::pane_mirror::MirrorOutbox,
+    },
+    MirrorInput {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+        input: zellij_utils::pane_mirror::MirrorInput,
+    },
+    MirrorResize {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+        size: Size,
+        focused: bool,
+        resize_allowed: bool,
+    },
+    MirrorFrameAck {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+        seq: u64,
+    },
+    MirrorDetach {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+    },
+    MirrorPark {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+    },
+    MirrorUnpark {
+        subscriber_id: crate::pane_mirror::MirrorSubscriberId,
+        resize_allowed: bool,
+    },
+    ToggleMirrorResize(ClientId, Option<NotificationEnd>),
+    SetMirrorResizesSourcePane(bool),
+    MirrorTick,
+    MirrorTransportEvent {
+        view_id: u32,
+        generation: u64,
+        event: zellij_utils::pane_mirror::MirrorTransportEvent,
+    },
+    SetLiveView {
+        plugin_pane_id: u32,
+        client_id: ClientId,
+        view: Option<zellij_utils::data::LiveView>,
+    },
+    SetLiveViewInput {
+        plugin_pane_id: u32,
+        client_id: ClientId,
+        capture: bool,
+    },
+    ClearLiveViewsOfPlugin(u32),
+    ReleaseLiveViewInputWithKey(ClientId),
+    ReportLiveViewCaptureChange,
+    SetLiveViewReleaseKey(Option<String>),
     DesktopNotificationResponse(Vec<u8>, ClientId),
     UpdateBackgroundPluginSubscriptions(PluginId, ClientId, HashSet<EventType>),
     ClearHintTextCache,
@@ -1125,7 +1204,7 @@ pub enum ScreenInstruction {
     EditScrollbackWithPaneId(PaneId, bool, Option<NotificationEnd>),
     ToggleFullscreenWithPaneId(PaneId, Option<NotificationEnd>),
     ToggleNoUiFullscreenWithPaneId(PaneId, Option<NotificationEnd>),
-    TogglePaneEmbedOrFloatingWithPaneId(PaneId, Option<NotificationEnd>),
+    TogglePaneEmbedOrFloatingWithPaneId(PaneId, Option<ClientId>, Option<NotificationEnd>),
     CloseFocusWithPaneId(PaneId, Option<NotificationEnd>),
     RenamePaneWithPaneId(PaneId, Vec<u8>, Option<NotificationEnd>),
     UndoRenamePaneWithPaneId(PaneId, Option<NotificationEnd>),
@@ -1238,6 +1317,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::MovePaneRight(..) => ScreenContext::MovePaneRight,
             ScreenInstruction::MovePaneLeft(..) => ScreenContext::MovePaneLeft,
             ScreenInstruction::Exit => ScreenContext::Exit,
+            ScreenInstruction::SessionEnding => ScreenContext::SessionEnding,
             ScreenInstruction::ClearScreen(..) => ScreenContext::ClearScreen,
             ScreenInstruction::DumpScreen(..) => ScreenContext::DumpScreen,
             ScreenInstruction::DumpLayout(..) => ScreenContext::DumpLayout,
@@ -1274,6 +1354,12 @@ impl From<&ScreenInstruction> for ScreenContext {
                 ScreenContext::ToggleActiveTerminalNoUiFullscreen
             },
             ScreenInstruction::TogglePaneFrames(..) => ScreenContext::TogglePaneFrames,
+            ScreenInstruction::ToggleStackListOrientation(..) => {
+                ScreenContext::ToggleStackListOrientation
+            },
+            ScreenInstruction::ToggleStackListOrientationWithPaneId(..) => {
+                ScreenContext::ToggleStackListOrientationWithPaneId
+            },
             ScreenInstruction::SetPaneFrameStyle(..) => ScreenContext::SetPaneFrameStyle,
             ScreenInstruction::SetSelectable(..) => ScreenContext::SetSelectable,
             ScreenInstruction::ShowPluginCursor(..) => ScreenContext::ShowPluginCursor,
@@ -1315,8 +1401,13 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::SetStructuredRenderSupport { .. } => {
                 ScreenContext::SetStructuredRenderSupport
             },
+            ScreenInstruction::SetClipboardPasteSupport { .. } => {
+                ScreenContext::SetClipboardPasteSupport
+            },
+            ScreenInstruction::PasteFromClipboard { .. } => ScreenContext::PasteFromClipboard,
             ScreenInstruction::RenderFrameAck { .. } => ScreenContext::RenderFrameAck,
             ScreenInstruction::ForwardHostQuery { .. } => ScreenContext::ForwardHostQuery,
+            ScreenInstruction::PromptReturnedInPane { .. } => ScreenContext::PromptReturnedInPane,
             ScreenInstruction::NestedSessionMessageFromPane { .. } => {
                 ScreenContext::NestedSessionMessageFromPane
             },
@@ -1460,7 +1551,8 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::SetMobileRenderPreferences { .. } => {
                 ScreenContext::SetMobileRenderPreferences
             },
-            ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(..) => {
+            ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(..)
+            | ScreenInstruction::MovePaneBetweenLayersForPaneId(..) => {
                 ScreenContext::TogglePaneEmbedOrEjectForPaneId
             },
             ScreenInstruction::CloseTabWithIndex(..) => ScreenContext::CloseTabWithIndex,
@@ -1524,6 +1616,16 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::SetSwapLayoutNotification(..) => {
                 ScreenContext::SetSwapLayoutNotification
             },
+            ScreenInstruction::ToggleBars(..) => ScreenContext::ToggleBars,
+            ScreenInstruction::HideBars(..) => ScreenContext::HideBars,
+            ScreenInstruction::ShowBars(..) => ScreenContext::ShowBars,
+            ScreenInstruction::HideBarByPaneId(..) => ScreenContext::HideBarByPaneId,
+            ScreenInstruction::SetHiddenBarsNotification(..) => {
+                ScreenContext::SetHiddenBarsNotification
+            },
+            ScreenInstruction::SetModeHintsWhenBarsHidden(..) => {
+                ScreenContext::SetModeHintsWhenBarsHidden
+            },
             ScreenInstruction::SetGraphemeClusters(..) => ScreenContext::SetGraphemeClusters,
             ScreenInstruction::GetSessionPreview { .. } => ScreenContext::GetSessionPreview,
             ScreenInstruction::GetSessionAttention { .. } => ScreenContext::GetSessionAttention,
@@ -1575,6 +1677,23 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::NotifyPaneClosedToSubscribers { .. } => {
                 ScreenContext::NotifyPaneClosedToSubscribers
             },
+            ScreenInstruction::MirrorAttach { .. }
+            | ScreenInstruction::MirrorInput { .. }
+            | ScreenInstruction::MirrorResize { .. }
+            | ScreenInstruction::MirrorFrameAck { .. }
+            | ScreenInstruction::MirrorDetach { .. }
+            | ScreenInstruction::MirrorPark { .. }
+            | ScreenInstruction::MirrorUnpark { .. }
+            | ScreenInstruction::ToggleMirrorResize(..)
+            | ScreenInstruction::SetMirrorResizesSourcePane(..)
+            | ScreenInstruction::MirrorTick
+            | ScreenInstruction::MirrorTransportEvent { .. }
+            | ScreenInstruction::SetLiveView { .. }
+            | ScreenInstruction::SetLiveViewInput { .. }
+            | ScreenInstruction::ClearLiveViewsOfPlugin(..)
+            | ScreenInstruction::ReleaseLiveViewInputWithKey(..)
+            | ScreenInstruction::ReportLiveViewCaptureChange
+            | ScreenInstruction::SetLiveViewReleaseKey(..) => ScreenContext::PaneMirror,
             ScreenInstruction::UpdateBackgroundPluginSubscriptions(..) => {
                 ScreenContext::UpdateBackgroundPluginSubscriptions
             },
@@ -1915,6 +2034,21 @@ fn format_guest_modal_shortcut(keys: &[KeyWithModifier]) -> Vec<String> {
 
 /// A [`Screen`] holds multiple [`Tab`]s, each one holding multiple [`panes`](crate::client::panes).
 /// It only directly controls which tab is active, delegating the rest to the individual `Tab`.
+struct RowShiftsWhileRendering;
+
+impl RowShiftsWhileRendering {
+    fn new(enabled: bool) -> Self {
+        crate::output::set_row_shifts(enabled);
+        RowShiftsWhileRendering
+    }
+}
+
+impl Drop for RowShiftsWhileRendering {
+    fn drop(&mut self) {
+        crate::output::set_row_shifts(false);
+    }
+}
+
 pub(crate) struct Screen {
     /// A Bus for sending and receiving messages with the other threads.
     pub bus: Bus<ScreenInstruction>,
@@ -1927,6 +2061,7 @@ pub(crate) struct Screen {
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
     stacked_resize: Rc<RefCell<bool>>,
     stacked_pane_list: Rc<RefCell<bool>>,
+    stacked_pane_list_orientation: StackListOrientation,
     sixel_image_store: Rc<RefCell<SixelImageStore>>,
     kitty_image_store: Rc<RefCell<KittyImageStore>>,
     kitty_host_capabilities: Rc<RefCell<HashMap<ClientId, KittyHostCapability>>>,
@@ -1934,12 +2069,14 @@ pub(crate) struct Screen {
     sixel_host_capabilities: Rc<RefCell<HashMap<ClientId, bool>>>,
     client_kitty_host_state: Rc<RefCell<HashMap<ClientId, HostKittyState>>>,
     structured_render_clients: Rc<RefCell<HashMap<ClientId, StructuredClientState>>>,
+    render_waits_for_ack: bool,
+    clipboard_paste_clients: HashMap<ClientId, Option<String>>,
     pending_client_vte_instructions: HashMap<ClientId, Vec<String>>,
     terminal_emulator_colors: Rc<RefCell<Palette>>,
     terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
     connected_clients: Rc<RefCell<HashMap<ClientId, bool>>>, // bool -> is_web_client
     client_display_slots: Rc<RefCell<HashMap<ClientId, usize>>>,
-    highest_client_id_seen: ClientId,
+    recently_disconnected_clients: VecDeque<ClientId>,
     /// The indices of this [`Screen`]'s active [`Tab`]s.
     active_tab_ids: BTreeMap<ClientId, usize>,
     client_sizes: HashMap<ClientId, Size>,
@@ -1953,6 +2090,7 @@ pub(crate) struct Screen {
     default_context_menu_config: ContextMenuConfig,
     context_menu_configs: HashMap<ClientId, ContextMenuConfig>,
     default_mousebinds: Arc<Mousebinds>,
+    configured_default_shell: Option<PathBuf>,
     client_mousebinds: HashMap<ClientId, Arc<Mousebinds>>,
     open_context_menus: HashMap<ClientId, (ContextMenuContext, Vec<ContextMenuEntry>)>,
     last_client_input: HashMap<ClientId, std::time::Instant>,
@@ -2019,6 +2157,10 @@ pub(crate) struct Screen {
     pub(crate) pending_session_card: Option<ClientId>,
     pub(crate) terminal_command_submitted: bool,
     pub(crate) swap_layout_notification: bool,
+    pub(crate) hidden_bars: HiddenBars,
+    pub(crate) hidden_bars_notification: bool,
+    pub(crate) mode_hints_when_bars_hidden: bool,
+    pub(crate) mode_hints_requested: HashSet<ClientId>,
     grapheme_clusters: bool,
     pub(crate) on_quit: zellij_utils::input::options::OnQuit,
     last_reported_client_visible_plugins: HashMap<ClientId, HashSet<PluginId>>,
@@ -2069,6 +2211,7 @@ pub(crate) struct Screen {
     pane_not_created_reasons: HashMap<PaneId, PaneNotCreatedReason>,
     mobile_web_prefs: HashMap<ClientId, MobileWebPrefs>,
     client_host_focused: HashMap<ClientId, bool>,
+    hidden_plugins: HashSet<u32>,
     client_notification_protocols: HashMap<ClientId, NotificationProtocol>,
     host_notification_protocol: HostNotificationProtocol,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
@@ -2081,6 +2224,9 @@ pub(crate) struct Screen {
         HashMap<ClientId, zellij_utils::session_history::SessionHistoryInfo>,
     remote_actions: crate::session_link::RemoteActions,
     pub(crate) pending_session_card_away_since: HashMap<ClientId, u64>,
+    pane_mirrors: mirror::PaneMirrors,
+    mirror_connector: Arc<dyn zellij_utils::pane_mirror::MirrorConnector>,
+    live_views: crate::pane_mirror::SharedLiveViews,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2146,6 +2292,8 @@ const STARTUP_SENTINEL_TOKEN: u32 = 0;
 const SERVER_FORWARD_TIMEOUT_MS: u64 = 1000;
 
 const SERVER_CLIPBOARD_FORWARD_TIMEOUT_MS: u64 = 35_000;
+
+const RECENTLY_DISCONNECTED_CLIENTS_LIMIT: usize = 256;
 
 pub(crate) const ECHO_WINDOW: Duration = Duration::from_millis(50);
 
@@ -2258,6 +2406,7 @@ impl Screen {
         support_kitty_graphics_protocol: bool,
         stacked_resize: bool,
         stacked_pane_list: bool,
+        stacked_pane_list_orientation: StackListOrientation,
         default_editor: Option<PathBuf>,
         web_clients_allowed: bool,
         web_sharing: WebSharing,
@@ -2289,6 +2438,7 @@ impl Screen {
             character_cell_size: Rc::new(RefCell::new(None)),
             stacked_resize: Rc::new(RefCell::new(stacked_resize)),
             stacked_pane_list: Rc::new(RefCell::new(stacked_pane_list)),
+            stacked_pane_list_orientation,
             sixel_image_store: Rc::new(RefCell::new(SixelImageStore::default())),
             kitty_image_store: Rc::new(RefCell::new(KittyImageStore::default())),
             kitty_host_capabilities: Rc::new(RefCell::new(HashMap::new())),
@@ -2296,11 +2446,13 @@ impl Screen {
             sixel_host_capabilities: Rc::new(RefCell::new(HashMap::new())),
             client_kitty_host_state: Rc::new(RefCell::new(HashMap::new())),
             structured_render_clients: Rc::new(RefCell::new(HashMap::new())),
+            render_waits_for_ack: false,
+            clipboard_paste_clients: HashMap::new(),
             pending_client_vte_instructions: HashMap::new(),
             style: client_attributes.style,
             connected_clients: Rc::new(RefCell::new(HashMap::new())),
             client_display_slots: Rc::new(RefCell::new(HashMap::new())),
-            highest_client_id_seen: 0,
+            recently_disconnected_clients: VecDeque::new(),
             active_tab_ids: BTreeMap::new(),
             client_sizes: HashMap::new(),
             global_last_active_tab_id: 0,
@@ -2315,6 +2467,7 @@ impl Screen {
             client_keybinds: BTreeMap::new(),
             default_context_menu_config: ContextMenuConfig::default(),
             context_menu_configs: HashMap::new(),
+            configured_default_shell: None,
             default_mousebinds: zellij_utils::input::config_settings::default_config()
                 .mousebinds
                 .clone(),
@@ -2372,11 +2525,18 @@ impl Screen {
             cached_layouts: vec![],
             cached_layout_errors: vec![],
             pane_render_subscribers: HashMap::new(),
+            pane_mirrors: Default::default(),
+            mirror_connector: Arc::new(zellij_utils::pane_mirror::LocalSocketConnector),
+            live_views: Default::default(),
             background_plugin_subscriptions: HashMap::new(),
             last_reported_plugin_tab_indices: HashMap::new(),
             pending_session_card: None,
             terminal_command_submitted: false,
             swap_layout_notification: true,
+            hidden_bars: HiddenBars::default(),
+            hidden_bars_notification: true,
+            mode_hints_when_bars_hidden: true,
+            mode_hints_requested: HashSet::new(),
             grapheme_clusters: false,
             on_quit: Default::default(),
             last_reported_client_visible_plugins: HashMap::new(),
@@ -2427,6 +2587,7 @@ impl Screen {
             pane_not_created_reasons: HashMap::new(),
             mobile_web_prefs: HashMap::new(),
             client_host_focused: HashMap::new(),
+            hidden_plugins: HashSet::new(),
             client_notification_protocols: HashMap::new(),
             host_notification_protocol: HostNotificationProtocol::default(),
             client_host_terminal_env: HashMap::new(),
@@ -2659,6 +2820,7 @@ impl Screen {
             },
         }
         self.clear_bell_for_focused_pane(client_id);
+        self.update_mode_hints(client_id);
     }
 
     /// A helper function to switch to a new tab at specified position.
@@ -3415,6 +3577,32 @@ impl Screen {
                 .push(vte_instruction.clone());
         }
     }
+    pub fn set_row_shift_support(&mut self, client_id: ClientId, row_shifts: bool) {
+        if let Some(state) = self
+            .structured_render_clients
+            .borrow_mut()
+            .get_mut(&client_id)
+        {
+            state.row_shifts = row_shifts;
+        }
+    }
+
+    fn row_shifts_possible(&self) -> bool {
+        if !self.watcher_clients.is_empty() {
+            return false;
+        }
+        let connected = self.connected_clients.borrow();
+        let mut clients = connected.keys();
+        let (Some(client_id), None) = (clients.next(), clients.next()) else {
+            return false;
+        };
+        self.structured_render_clients
+            .borrow()
+            .get(client_id)
+            .map(|state| state.enabled && state.row_shifts && state.in_flight.is_none())
+            .unwrap_or(false)
+    }
+
     pub fn update_structured_render_support(&mut self, client_id: ClientId, supported: bool) {
         if !supported {
             self.release_structured_render_state(client_id);
@@ -3496,6 +3684,17 @@ impl Screen {
         }
     }
 
+    fn pace_structured_payloads_shifted(&mut self, client_id: ClientId) {
+        if let Some(state) = self
+            .structured_render_clients
+            .borrow_mut()
+            .get_mut(&client_id)
+        {
+            let size = state.size;
+            state.reset_viewport(size);
+        }
+    }
+
     fn pace_structured_payloads(
         &mut self,
         payloads: &mut HashMap<ClientId, RenderPayload>,
@@ -3507,6 +3706,7 @@ impl Screen {
             .map(|(client_id, _)| *client_id)
             .collect();
         let mut abandoned = vec![];
+        let mut shifted = vec![];
         {
             let clients = self.structured_render_clients.clone();
             let mut clients = clients.borrow_mut();
@@ -3534,12 +3734,25 @@ impl Screen {
                 }
                 let view = structured_render::decode(frame)
                     .map_err(|e| anyhow!("{}: {}", err_context, e))?;
+                if !view.shifts().is_empty() {
+                    payloads.remove(&client_id);
+                    abandoned.push(client_id);
+                    shifted.push(client_id);
+                    continue;
+                }
                 state.overlay.merge_frame(&view);
                 payloads.remove(&client_id);
             }
         }
         if abandoned.is_empty() {
             return Ok(());
+        }
+        for client_id in shifted {
+            self.pace_structured_payloads_shifted(client_id);
+            abandoned.retain(|abandoned_id| *abandoned_id != client_id);
+            if let Some(watcher_state) = self.watcher_clients.get_mut(&client_id) {
+                watcher_state.set_force_render();
+            }
         }
         for client_id in abandoned {
             log::warn!(
@@ -3567,25 +3780,88 @@ impl Screen {
             return Ok(());
         }
         state.disarm();
-        if !state.overlay.is_dirty() {
-            return Ok(());
+        if state.overlay.is_dirty() {
+            let next_seq = state.allocate_seq();
+            let frame = state.overlay.drain(next_seq);
+            state.arm(next_seq);
+            drop(clients);
+            let mut payloads = HashMap::new();
+            payloads.insert(client_id, RenderPayload::Frame(frame));
+            self.bus
+                .senders
+                .send_to_server(ServerInstruction::Render(Some(payloads)))
+                .context("failed to emit a paced render frame")?;
+        } else {
+            drop(clients);
         }
-        let next_seq = state.allocate_seq();
-        let frame = state.overlay.drain(next_seq);
-        state.arm(next_seq);
-        drop(clients);
-        let mut payloads = HashMap::new();
-        payloads.insert(client_id, RenderPayload::Frame(frame));
-        self.bus
-            .senders
-            .send_to_server(ServerInstruction::Render(Some(payloads)))
-            .context("failed to emit a paced render frame")
+        if std::mem::take(&mut self.render_waits_for_ack) {
+            self.render_to_clients()?;
+        }
+        Ok(())
+    }
+
+    fn every_client_awaits_a_frame_ack(&self) -> bool {
+        if !self.watcher_clients.is_empty() {
+            return false;
+        }
+        let connected = self.connected_clients.borrow();
+        if connected.is_empty() {
+            return false;
+        }
+        let structured = self.structured_render_clients.borrow();
+        connected.keys().all(|client_id| {
+            structured
+                .get(client_id)
+                .map(|state| {
+                    state.enabled && state.in_flight.is_some() && !state.delivery_deadline_expired()
+                })
+                .unwrap_or(false)
+        })
     }
 
     fn release_structured_render_state(&mut self, client_id: ClientId) {
         self.structured_render_clients
             .borrow_mut()
             .remove(&client_id);
+        self.clipboard_paste_clients.remove(&client_id);
+    }
+
+    pub fn update_clipboard_paste_support(
+        &mut self,
+        client_id: ClientId,
+        supported: bool,
+        shortcut: Option<String>,
+    ) {
+        if supported {
+            self.clipboard_paste_clients.insert(client_id, shortcut);
+        } else {
+            self.clipboard_paste_clients.remove(&client_id);
+        }
+    }
+
+    pub fn client_can_paste_from_clipboard(&self, client_id: ClientId) -> bool {
+        self.clipboard_paste_clients.contains_key(&client_id)
+    }
+
+    pub fn client_paste_shortcut(&self, client_id: ClientId) -> Option<String> {
+        self.clipboard_paste_clients
+            .get(&client_id)
+            .cloned()
+            .flatten()
+    }
+
+    fn paste_from_clipboard(&self, client_id: ClientId, pane_id: zellij_utils::data::PaneId) {
+        if !self.client_can_paste_from_clipboard(client_id) {
+            return;
+        }
+        if let Some(os_input) = &self.bus.os_input {
+            let _ = os_input.send_to_client(
+                client_id,
+                ServerToClientMsg::PasteFromClipboard {
+                    pane_id: Some(pane_id),
+                },
+            );
+        }
     }
 
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) {
@@ -4816,6 +5092,23 @@ impl Screen {
         let _ = self.log_and_report_session_state();
     }
 
+    pub fn handle_prompt_returned_in_pane(&mut self, pane_id: PaneId) {
+        if !self.nested_guest_tracker.is_known(pane_id) {
+            return;
+        }
+        log::info!(
+            "shell prompt returned in pane {:?} while a nested session guest was still registered, treating the guest as gone",
+            pane_id
+        );
+        self.clear_nested_guest(pane_id);
+        for tab in self.tabs.values_mut() {
+            if let Some(pane) = tab.get_pane_with_id_mut(pane_id) {
+                pane.reset_input_modes_left_by_lost_guest();
+                break;
+            }
+        }
+    }
+
     pub fn clear_nested_guest(&mut self, pane_id: PaneId) {
         let was_nested_guest = self.nested_guest_tracker.is_known(pane_id);
         self.nested_guest_tracker.remove(pane_id);
@@ -5573,7 +5866,17 @@ impl Screen {
         let has_watchers = !self.watcher_clients.is_empty(); // No change needed
 
         self.sync_structured_client_viewports();
+        if self.every_client_awaits_a_frame_ack() {
+            self.render_waits_for_ack = true;
+            return Ok(());
+        }
+        self.render_waits_for_ack = false;
+        let _row_shifts = RowShiftsWhileRendering::new(self.row_shifts_possible());
         self.sync_attention_visibility();
+        self.sync_plugin_visibility();
+        self.sync_live_views();
+        self.apply_mirror_pins();
+        self.deliver_to_mirrors();
 
         // Track whether non-watcher output was dirty for conditional watcher rendering
         let non_watcher_output_was_dirty;
@@ -6283,6 +6586,7 @@ impl Screen {
             self.character_cell_size.clone(),
             self.stacked_resize.clone(),
             self.stacked_pane_list.clone(),
+            self.stacked_pane_list_orientation,
             self.sixel_image_store.clone(),
             self.kitty_image_store.clone(),
             self.bus
@@ -6339,6 +6643,7 @@ impl Screen {
         tab.update_selection_options(self.osc133_command_selection, self.word_separators.clone());
         tab.update_context_menu_enabled(self.context_menu_enabled);
         tab.update_grapheme_clusters(self.grapheme_clusters);
+        tab.set_live_views(self.live_views.clone());
         self.tabs.insert(tab_id, tab);
         Ok(())
     }
@@ -6511,7 +6816,7 @@ impl Screen {
             })
             .with_context(err_context)?;
 
-        let client_has_since_disconnected = client_id <= self.highest_client_id_seen;
+        let client_has_since_disconnected = self.recently_disconnected_clients.contains(&client_id);
         if !self.active_tab_ids.contains_key(&client_id) && !client_has_since_disconnected {
             self.add_client(client_id, is_web_client)
                 .with_context(err_context)?;
@@ -6584,7 +6889,8 @@ impl Screen {
             bail!("Can't find a valid tab to attach client to!");
         };
 
-        self.highest_client_id_seen = self.highest_client_id_seen.max(client_id);
+        self.recently_disconnected_clients
+            .retain(|disconnected| *disconnected != client_id);
         self.active_tab_ids.insert(client_id, tab_index);
         self.release_kitty_host_state(client_id);
         self.connected_clients
@@ -6646,7 +6952,12 @@ impl Screen {
 
     pub fn remove_client(&mut self, client_id: ClientId) -> Result<()> {
         let err_context = || format!("failed to remove client {client_id}");
-        self.highest_client_id_seen = self.highest_client_id_seen.max(client_id);
+        if !self.recently_disconnected_clients.contains(&client_id) {
+            if self.recently_disconnected_clients.len() >= RECENTLY_DISCONNECTED_CLIENTS_LIMIT {
+                self.recently_disconnected_clients.pop_front();
+            }
+            self.recently_disconnected_clients.push_back(client_id);
+        }
 
         self.set_client_dimmed(client_id, false, None);
         self.close_popup_for_client(client_id);
@@ -6772,6 +7083,32 @@ impl Screen {
         }
         self.log_and_report_session_state().non_fatal();
         Ok(())
+    }
+
+    pub(crate) fn sync_plugin_visibility(&mut self) {
+        let mut present = HashSet::new();
+        let mut shown = HashSet::new();
+        for tab in self.tabs.values() {
+            present.extend(tab.all_plugin_ids());
+            shown.extend(tab.shown_plugin_ids());
+        }
+        let mut updates = vec![];
+        for plugin_id in &present {
+            let is_shown = shown.contains(plugin_id);
+            let was_hidden = self.hidden_plugins.contains(plugin_id);
+            if is_shown == was_hidden {
+                updates.push((Some(*plugin_id), None, Event::Visible(is_shown)));
+            }
+        }
+        self.hidden_plugins = present.difference(&shown).copied().collect();
+        if updates.is_empty() {
+            return;
+        }
+        self.bus
+            .senders
+            .send_to_plugin(PluginInstruction::Update(updates))
+            .context("failed to update plugin visibility")
+            .non_fatal();
     }
 
     pub fn add_watcher_client(&mut self, client_id: ClientId) -> Result<()> {
@@ -7090,7 +7427,13 @@ impl Screen {
         let mut visible: HashMap<ClientId, HashSet<PluginId>> = HashMap::new();
         for (client_id, tab_id) in self.active_tab_ids.iter() {
             if let Some(tab) = self.tabs.get(tab_id) {
-                visible.insert(*client_id, tab.get_plugin_ids().into_iter().collect());
+                visible.insert(
+                    *client_id,
+                    tab.get_plugin_ids()
+                        .into_iter()
+                        .chain(tab.popup_plugin_ids_for_client(*client_id))
+                        .collect(),
+                );
             }
         }
         if visible == self.last_reported_client_visible_plugins {
@@ -7114,6 +7457,7 @@ impl Screen {
         self.reconcile_all_single_pane_focus();
         self.report_plugin_tab_indices();
         self.report_client_visible_plugins();
+        self.sync_plugin_visibility();
         // generate own session info
         let pane_manifest = self.generate_and_report_pane_state()?;
         let tab_infos = self.generate_and_report_tab_state()?;
@@ -7986,7 +8330,8 @@ impl Screen {
         Ok(Ok(()))
     }
 
-    fn propagate_mode_info(&mut self, mode_info: ModeInfo, client_id: ClientId) -> Result<()> {
+    fn propagate_mode_info(&mut self, mut mode_info: ModeInfo, client_id: ClientId) -> Result<()> {
+        mode_info.hidden_bars = self.hidden_bars.clone();
         self.mode_info.insert(client_id, mode_info.clone());
         for tab in self.tabs.values_mut() {
             tab.change_mode_info(mode_info.clone(), client_id);
@@ -8013,6 +8358,8 @@ impl Screen {
         if self.nested_via_client_id == Some(client_id) {
             self.report_upward();
         }
+        self.report_live_views();
+        self.update_mode_hints(client_id);
         Ok(())
     }
 
@@ -9179,8 +9526,10 @@ impl Screen {
         // clients that don't yet have a per-client `mode_info` entry, so its
         // keybinds and base mode must be kept in sync with reconfigures.
         self.update_keybinds(new_keybinds, client_id);
+        self.report_live_views();
         self.default_mode_info.update_default_mode(new_default_mode);
         self.default_shell = default_shell.clone().unwrap_or_else(|| get_default_shell());
+        self.configured_default_shell = default_shell.clone();
         self.default_editor = default_editor.clone().or_else(|| get_default_editor());
         self.auto_layout = auto_layout;
         self.copy_options.command = copy_command.clone();
@@ -9605,6 +9954,9 @@ impl Screen {
         if event.event_type == MouseEventType::Press {
             self.record_client_input(client_id);
         }
+        if self.handle_live_view_mouse_event(&event, client_id) {
+            return;
+        }
         if self.handle_popup_mouse_event(&event, client_id) {
             let ends_a_held_gesture = event.event_type == MouseEventType::Release
                 && self
@@ -9723,20 +10075,26 @@ impl Screen {
     }
     fn run_mouse_bound_actions(&self, actions: Vec<Action>, client_id: ClientId) {
         let senders = self.bus.senders.clone();
-        let default_mode = self.base_input_mode();
+        let default_mode = self
+            .mode_info
+            .get(&client_id)
+            .and_then(|mode_info| mode_info.base_mode)
+            .unwrap_or_else(|| self.base_input_mode());
+        let default_shell = self.configured_default_shell.clone().map(|command| {
+            TerminalAction::RunCommand(RunCommand {
+                command,
+                use_terminal_title: true,
+                ..Default::default()
+            })
+        });
         std::thread::spawn(move || {
             for action in actions {
-                if let Err(e) = crate::route::route_action(
+                if let Err(e) = crate::route::route_bound_mouse_action(
                     action,
                     client_id,
-                    None,
-                    None,
                     senders.clone(),
-                    None,
-                    None,
+                    default_shell.clone(),
                     default_mode,
-                    None,
-                    false,
                 ) {
                     log::error!("Failed to run a mouse-bound action: {:?}", e);
                 }
@@ -9840,6 +10198,7 @@ impl Screen {
                     // when dumping the layout we want the "real" pane and not the
                     // editor pane
                     let geom_override = serialization_geoms.get(pane_id).copied();
+                    let stack_orientation = tab.stack_list_orientation_for_serialization(pane_id);
                     let (pane_id, p) = match suppressed_panes.remove(pane_id) {
                         Some((is_scrollback_editor, suppressed_pane)) if *is_scrollback_editor => {
                             (suppressed_pane.pid(), suppressed_pane)
@@ -9850,10 +10209,11 @@ impl Screen {
                         pane_id,
                         p,
                         geom_override.unwrap_or_else(|| p.position_and_size()),
+                        stack_orientation,
                     )
                 })
                 .chain(tab.hidden_stack_list_members_for_serialization())
-                .map(|(pane_id, p, geom)| {
+                .map(|(pane_id, p, geom, stack_orientation)| {
                     let focused_clients: Vec<ClientId> = active_pane_ids
                         .iter()
                         .filter_map(|(c_id, p_id)| {
@@ -9878,6 +10238,7 @@ impl Screen {
                         default_bg,
                         p.border_style_override(),
                     )
+                    .with_stack_orientation(stack_orientation)
                     .with_attention_flags(
                         self.attention.pane_is_muted(&pane_id.into()),
                         self.attention.pane_ignores_output(&pane_id.into()),
@@ -10352,6 +10713,10 @@ impl Screen {
         }
     }
     fn notify_pane_closed_to_subscribers(&mut self, pane_id: zellij_utils::data::PaneId) {
+        self.notify_mirrors_pane_closed(pane_id.into());
+        if let zellij_utils::data::PaneId::Plugin(plugin_pane_id) = pane_id {
+            self.forget_live_views_of_closed_pane(plugin_pane_id);
+        }
         let mut dead_subscribers = Vec::new();
 
         for (subscriber_id, subscription) in &mut self.pane_render_subscribers {
@@ -10462,6 +10827,7 @@ pub(crate) fn screen_thread_main(
     default_layout: Box<Layout>,
     default_keybinds: SharedKeybinds,
     session_id: String,
+    live_view_captures: crate::pane_mirror::SharedLiveViewCaptures,
 ) -> Result<()> {
     // Resolve `theme_dark` / `theme_light` to concrete `Styling` from the
     // bundled themes BEFORE `config.options` is moved out below. These
@@ -10496,6 +10862,7 @@ pub(crate) fn screen_thread_main(
     let scrollback_lines_to_serialize = config_options.scrollback_lines_to_serialize;
     let session_is_mirrored = config_options.mirror_session.unwrap_or(false);
     let layout_dir = config_options.layout_dir;
+    let configured_default_shell = config_options.default_shell.clone();
     #[cfg(test)]
     let default_shell = config_options
         .default_shell
@@ -10536,6 +10903,9 @@ pub(crate) fn screen_thread_main(
         .unwrap_or(true);
     let stacked_resize = config_options.stacked_resize.unwrap_or(true);
     let stacked_pane_list = config_options.stacked_pane_list.unwrap_or(true);
+    let stacked_pane_list_orientation = config_options
+        .stacked_pane_list_orientation
+        .unwrap_or_default();
     let web_clients_allowed = config_options
         .web_sharing
         .map(|s| s.web_clients_allowed())
@@ -10593,6 +10963,7 @@ pub(crate) fn screen_thread_main(
         support_kitty_graphics_protocol,
         stacked_resize,
         stacked_pane_list,
+        stacked_pane_list_orientation,
         default_editor,
         web_clients_allowed,
         web_sharing,
@@ -10612,15 +10983,26 @@ pub(crate) fn screen_thread_main(
         session_id,
     );
     screen.default_keybinds = default_keybinds;
+    screen.live_views.borrow_mut().captures = live_view_captures;
     screen.default_context_menu_config = config.context_menu.clone();
     screen.default_mousebinds = config.mousebinds.clone();
+    screen.configured_default_shell = configured_default_shell;
     screen.update_context_menu_enabled(config_options.context_menu_enabled.unwrap_or(true));
     screen.host_theme_dark_styling = host_theme_dark_styling;
     screen.host_theme_light_styling = host_theme_light_styling;
     screen.paste_buffer_read_enabled = dangerously_enable_paste_buffer_read;
     screen.swap_layout_notification = config_options.swap_layout_notification.unwrap_or(true);
     screen.update_grapheme_clusters(config_options.grapheme_clusters.unwrap_or(true));
+    screen
+        .set_mirror_resizes_source_pane(config_options.mirror_resizes_source_pane.unwrap_or(true));
+    screen.set_live_view_release_key(config_options.live_view_release_key.clone());
     screen.on_quit = config_options.on_quit.unwrap_or_default();
+    screen.hidden_bars = config_options
+        .bars_hidden_on_start
+        .clone()
+        .unwrap_or_default();
+    screen.hidden_bars_notification = config_options.hidden_bars_notification.unwrap_or(true);
+    screen.mode_hints_when_bars_hidden = config_options.mode_hints_when_bars_hidden.unwrap_or(true);
     screen.set_host_notification_protocol(host_notification_protocol);
     screen
         .attention
@@ -11050,6 +11432,7 @@ pub(crate) fn screen_thread_main(
                 completion,
             ) => {
                 screen.record_client_input(client_id);
+                screen.release_live_view_if_unreachable(client_id);
                 if screen.send_key_to_popup(
                     client_id,
                     key_with_modifier.clone(),
@@ -11096,6 +11479,15 @@ pub(crate) fn screen_thread_main(
                             )]));
                         continue;
                     }
+                }
+                if screen.write_to_live_view(
+                    client_id,
+                    &key_with_modifier,
+                    &raw_bytes,
+                    is_kitty_keyboard_protocol,
+                ) {
+                    screen.render(None)?;
+                    continue;
                 }
                 let mut state_changed = false;
                 let client_input_mode = screen.get_client_input_mode(client_id);
@@ -11177,6 +11569,7 @@ pub(crate) fn screen_thread_main(
                         );
                     },
                 };
+                screen.note_attention_input();
                 if state_changed {
                     screen.log_and_report_session_state()?;
                 }
@@ -12334,6 +12727,33 @@ pub(crate) fn screen_thread_main(
                 screen.render(None)?;
                 screen.log_and_report_session_state()?;
             },
+            ScreenInstruction::ToggleStackListOrientation(client_id, _completion_tx) => {
+                active_tab_and_connected_client_id!(
+                    screen,
+                    client_id,
+                    |tab: &mut Tab, client_id: ClientId| {
+                        tab.toggle_stack_list_orientation(client_id);
+                    }
+                );
+                screen.render(None)?;
+                screen.log_and_report_session_state()?;
+            },
+            ScreenInstruction::ToggleStackListOrientationWithPaneId(
+                pane_id,
+                mut _completion_tx,
+            ) => {
+                let toggled = screen
+                    .tabs
+                    .values_mut()
+                    .any(|tab| tab.toggle_stack_list_orientation_of_pane(pane_id));
+                if toggled {
+                    screen.render(None)?;
+                    screen.log_and_report_session_state()?;
+                } else if let Some(ref mut c) = _completion_tx {
+                    c.set_exit_status(1);
+                    c.set_error_message(format!("Pane {:?} is not in a stack", pane_id));
+                }
+            },
             ScreenInstruction::SetPaneFrameStyle(pane_frame_style, _completion_tx) => {
                 screen.pane_frame_style = pane_frame_style;
                 for tab in screen.tabs.values_mut() {
@@ -12458,6 +12878,7 @@ pub(crate) fn screen_thread_main(
                     (client_id, is_web_client),
                     blocking_terminal,
                 )?;
+                screen.apply_hidden_bars_to_tab(tab_id);
                 let tab_of_layout = screen.tabs.get(&tab_id);
                 let pane_exists_in_tab = |pane_id: &PaneId| {
                     tab_of_layout
@@ -12725,9 +13146,21 @@ pub(crate) fn screen_thread_main(
             ScreenInstruction::SetStructuredRenderSupport {
                 client_id,
                 supported,
+                row_shifts,
             } => {
                 screen.update_structured_render_support(client_id, supported);
+                screen.set_row_shift_support(client_id, row_shifts);
                 screen.render(None)?;
+            },
+            ScreenInstruction::SetClipboardPasteSupport {
+                client_id,
+                supported,
+                shortcut,
+            } => {
+                screen.update_clipboard_paste_support(client_id, supported, shortcut);
+            },
+            ScreenInstruction::PasteFromClipboard { client_id, pane_id } => {
+                screen.paste_from_clipboard(client_id, pane_id);
             },
             ScreenInstruction::RenderFrameAck { client_id, seq } => {
                 screen.handle_render_frame_ack(client_id, seq)?;
@@ -12740,6 +13173,9 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::NestedGuestPingTick { pane_id } => {
                 screen.handle_nested_guest_ping_tick(pane_id);
+            },
+            ScreenInstruction::PromptReturnedInPane { pane_id } => {
+                screen.handle_prompt_returned_in_pane(pane_id);
             },
             ScreenInstruction::NestedSessionMessageFromHost { client_id, message } => {
                 screen.handle_nested_session_message_from_host(client_id, message);
@@ -12860,7 +13296,13 @@ pub(crate) fn screen_thread_main(
                     .copy_selection(client_id), ?);
                 screen.render(None)?;
             },
+            ScreenInstruction::SessionEnding => {
+                screen.end_mirrors_with_the_session();
+            },
             ScreenInstruction::Exit => {
+                screen.close_all_mirror_subscribers(
+                    zellij_utils::data::MirrorClosedReason::SessionEnding,
+                );
                 break;
             },
             ScreenInstruction::ToggleTab(
@@ -12893,6 +13335,7 @@ pub(crate) fn screen_thread_main(
                     screen.go_to_tab(tab_position_to_focus, client_id)?;
                 }
                 screen.show_guest_modals_for_new_client(client_id);
+                screen.show_hidden_bars_notification_on_attach(client_id);
                 let focused_pane_id = screen.get_active_pane_id(&client_id);
                 if let Some(focused) = focused_pane_id {
                     screen.report_key_passthrough_state(client_id, focused, focused);
@@ -12913,6 +13356,8 @@ pub(crate) fn screen_thread_main(
                 screen.last_session_history_infos.remove(&client_id);
                 screen.pending_session_card_away_since.remove(&client_id);
                 let was_attached = screen.connected_clients.borrow().contains_key(&client_id);
+                screen.clear_live_views_of_client(client_id);
+                screen.mode_hints_requested.remove(&client_id);
                 screen.remove_client(client_id).non_fatal();
                 if was_attached {
                     screen.log_and_report_session_state().non_fatal();
@@ -13357,6 +13802,7 @@ pub(crate) fn screen_thread_main(
                     screen.bus.senders.send_to_screen(event).non_fatal();
                 }
 
+                screen.apply_hidden_bars_to_all_tabs();
                 // Single render and log after all tabs are updated (performance optimization)
                 screen.log_and_report_session_state()?;
                 let _ = screen.render(None);
@@ -13665,6 +14111,7 @@ pub(crate) fn screen_thread_main(
                         PaneNotCreatedReason::TabNotFound,
                     );
                 }
+                screen.apply_hidden_bars_to_tab_with_pane(PaneId::Plugin(plugin_id));
                 screen.finish_pane_creation(
                     PaneId::Plugin(plugin_id),
                     &mut completion_tx,
@@ -13685,11 +14132,11 @@ pub(crate) fn screen_thread_main(
                 }
                 screen.render(None)?;
             },
-            ScreenInstruction::StartPluginLoadingIndication(pid, loading_indication) => {
+            ScreenInstruction::StartPluginLoadingIndication(pid, loading_indication, client_id) => {
                 let all_tabs = screen.get_tabs_mut();
                 for tab in all_tabs.values_mut() {
                     if tab.has_plugin(pid) {
-                        tab.start_plugin_loading_indication(pid, loading_indication);
+                        tab.start_plugin_loading_indication(pid, loading_indication, client_id);
                         break;
                     }
                 }
@@ -13798,6 +14245,16 @@ pub(crate) fn screen_thread_main(
                                 screen.render(None)?;
                                 screen.log_and_report_session_state()?;
                             } else {
+                                let floating_session_manager = (should_float
+                                    && !should_open_in_place
+                                    && popups::is_session_manager(&run_plugin))
+                                .then(|| screen.get_active_tab(client_id).ok())
+                                .flatten()
+                                .map(popups::session_manager_coordinates);
+                                let (size, coordinates) = match floating_session_manager {
+                                    Some((coordinates, content)) => (content, Some(coordinates)),
+                                    None => (Size::default(), None),
+                                };
                                 screen
                                     .bus
                                     .senders
@@ -13810,11 +14267,11 @@ pub(crate) fn screen_thread_main(
                                         tab_index,
                                         None,
                                         client_id,
-                                        Size::default(),
+                                        size,
                                         skip_cache,
                                         None,
                                         None,
-                                        None,
+                                        coordinates,
                                         completion_tx,
                                     ))?;
                             }
@@ -14137,7 +14594,9 @@ pub(crate) fn screen_thread_main(
                     }
                 });
 
-                if !found {
+                if found {
+                    screen.report_popup_state_for_plugin(plugin_id);
+                } else {
                     log::error!("PluginId '{}' not found - caching request", plugin_id);
                     pending_events_waiting_for_client.push(
                         ScreenInstruction::RequestPluginPermissions(plugin_id, plugin_permission),
@@ -14420,6 +14879,7 @@ pub(crate) fn screen_thread_main(
                         }
                     },
                     None => {
+                        screen.release_live_view_if_unreachable(client_id);
                         active_tab_and_connected_client_id!(
                             screen,
                             client_id,
@@ -14655,6 +15115,16 @@ pub(crate) fn screen_thread_main(
                     if tab.has_pane_with_pid(&pane_id) {
                         tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, None)
                             .non_fatal();
+                        break;
+                    }
+                }
+                screen.render(None)?;
+            },
+            ScreenInstruction::MovePaneBetweenLayersForPaneId(pane_id, client_id) => {
+                let all_tabs = screen.get_tabs_mut();
+                for tab in all_tabs.values_mut() {
+                    if tab.has_pane_with_pid(&pane_id) {
+                        tab.move_pane_between_layers(pane_id, client_id).non_fatal();
                         break;
                     }
                 }
@@ -15006,6 +15476,30 @@ pub(crate) fn screen_thread_main(
             ScreenInstruction::SetSwapLayoutNotification(enabled) => {
                 screen.swap_layout_notification = enabled;
             },
+            ScreenInstruction::ToggleBars(bars, client_id, _completion_tx) => {
+                screen.toggle_bars(&bars, client_id);
+                screen.log_and_report_session_state()?;
+            },
+            ScreenInstruction::HideBars(bars, client_id, _completion_tx) => {
+                screen.hide_bars(&bars, client_id);
+                screen.log_and_report_session_state()?;
+            },
+            ScreenInstruction::ShowBars(_client_id, _completion_tx) => {
+                screen.show_bars();
+                screen.log_and_report_session_state()?;
+            },
+            ScreenInstruction::HideBarByPaneId(pane_id, client_id, _completion_tx) => {
+                screen.hide_bar_by_pane_id(pane_id, client_id);
+                screen.log_and_report_session_state()?;
+            },
+            ScreenInstruction::SetHiddenBarsNotification(enabled) => {
+                screen.hidden_bars_notification = enabled;
+            },
+            ScreenInstruction::SetModeHintsWhenBarsHidden(enabled) => {
+                screen.mode_hints_when_bars_hidden = enabled;
+                screen.update_mode_hints_for_all_clients();
+                screen.render(None)?;
+            },
             ScreenInstruction::SetGraphemeClusters(enabled) => {
                 screen.update_grapheme_clusters(enabled);
             },
@@ -15115,7 +15609,7 @@ pub(crate) fn screen_thread_main(
                 tab_id,
                 run_plugin_or_alias,
                 placement,
-                kind,
+                behavior,
                 width,
                 height,
                 anchor_pane,
@@ -15126,7 +15620,7 @@ pub(crate) fn screen_thread_main(
                     tab_id,
                     run_plugin_or_alias,
                     placement,
-                    kind,
+                    behavior,
                     width,
                     height,
                     anchor_pane,
@@ -15142,6 +15636,8 @@ pub(crate) fn screen_thread_main(
                 caller_pane_id,
                 placement,
                 focused,
+                capture_all_keys,
+                outside_click,
             } => {
                 screen.open_pipe_popup(
                     pipe_id,
@@ -15149,6 +15645,8 @@ pub(crate) fn screen_thread_main(
                     caller_pane_id,
                     placement,
                     focused,
+                    capture_all_keys,
+                    outside_click,
                 );
             },
             ScreenInstruction::OpenPromptPopup {
@@ -15159,7 +15657,7 @@ pub(crate) fn screen_thread_main(
                 placement,
                 focused,
                 capture_all_keys,
-                closes_on_outside_click,
+                outside_click,
             } => {
                 screen.open_prompt_popup(
                     caller,
@@ -15169,7 +15667,7 @@ pub(crate) fn screen_thread_main(
                     placement,
                     focused,
                     capture_all_keys,
-                    closes_on_outside_click,
+                    outside_click,
                 );
             },
             ScreenInstruction::CloseTopPopup(client_id) => {
@@ -15325,6 +15823,84 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::NotifyPaneClosedToSubscribers { pane_id } => {
                 screen.notify_pane_closed_to_subscribers(pane_id);
+            },
+            ScreenInstruction::MirrorAttach {
+                subscriber_id,
+                attach,
+                outbox,
+            } => {
+                screen.mirror_attach(subscriber_id, attach, outbox);
+            },
+            ScreenInstruction::MirrorInput {
+                subscriber_id,
+                input,
+            } => {
+                screen.mirror_input(subscriber_id, input);
+            },
+            ScreenInstruction::MirrorResize {
+                subscriber_id,
+                size,
+                focused,
+                resize_allowed,
+            } => {
+                screen.mirror_resize(subscriber_id, size, focused, resize_allowed);
+            },
+            ScreenInstruction::MirrorFrameAck { subscriber_id, seq } => {
+                screen.mirror_frame_ack(subscriber_id, seq);
+            },
+            ScreenInstruction::MirrorDetach { subscriber_id } => {
+                screen.mirror_detach(subscriber_id);
+            },
+            ScreenInstruction::MirrorPark { subscriber_id } => {
+                screen.mirror_park(subscriber_id);
+            },
+            ScreenInstruction::MirrorUnpark {
+                subscriber_id,
+                resize_allowed,
+            } => {
+                screen.mirror_unpark(subscriber_id, resize_allowed);
+            },
+            ScreenInstruction::ToggleMirrorResize(client_id, completion) => {
+                screen.toggle_live_view_resize(client_id, completion);
+            },
+            ScreenInstruction::SetMirrorResizesSourcePane(resizes_source_pane) => {
+                screen.set_mirror_resizes_source_pane(resizes_source_pane);
+            },
+            ScreenInstruction::MirrorTick => {
+                screen.mirror_tick();
+            },
+            ScreenInstruction::MirrorTransportEvent {
+                view_id,
+                generation,
+                event,
+            } => {
+                screen.handle_live_view_transport_event(view_id, generation, event);
+            },
+            ScreenInstruction::SetLiveView {
+                plugin_pane_id,
+                client_id,
+                view,
+            } => {
+                screen.set_live_view(plugin_pane_id, client_id, view);
+            },
+            ScreenInstruction::SetLiveViewInput {
+                plugin_pane_id,
+                client_id,
+                capture,
+            } => {
+                screen.set_live_view_input(plugin_pane_id, client_id, capture);
+            },
+            ScreenInstruction::ClearLiveViewsOfPlugin(plugin_pane_id) => {
+                screen.clear_live_views_of_plugin(plugin_pane_id);
+            },
+            ScreenInstruction::ReleaseLiveViewInputWithKey(client_id) => {
+                screen.release_live_view_input(client_id, zellij_utils::data::LiveViewRelease::Key);
+            },
+            ScreenInstruction::ReportLiveViewCaptureChange => {
+                screen.after_live_view_capture_change();
+            },
+            ScreenInstruction::SetLiveViewReleaseKey(release_key) => {
+                screen.set_live_view_release_key(release_key);
             },
             ScreenInstruction::UpdateBackgroundPluginSubscriptions(
                 plugin_id,
@@ -15654,13 +16230,16 @@ pub(crate) fn screen_thread_main(
                 screen.render(None)?;
                 screen.log_and_report_session_state()?;
             },
-            ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(pane_id, mut _completion_tx) => {
+            ScreenInstruction::TogglePaneEmbedOrFloatingWithPaneId(
+                pane_id,
+                client_id,
+                mut _completion_tx,
+            ) => {
                 let all_tabs = screen.get_tabs_mut();
                 let mut found = false;
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
-                        tab.toggle_pane_embed_or_floating_for_pane_id(pane_id, None)
-                            .non_fatal();
+                        tab.move_pane_between_layers(pane_id, client_id).non_fatal();
                         found = true;
                         break;
                     }

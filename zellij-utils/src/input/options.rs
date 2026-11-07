@@ -1,6 +1,6 @@
 //! Handles cli and configuration options
 use crate::cli::Command;
-use crate::data::{InputMode, ThemeHue, WebSharing};
+use crate::data::{HiddenBars, InputMode, ThemeHue, WebSharing};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -162,6 +162,39 @@ impl FromStr for PaneFrameStyle {
             "none" => Ok(PaneFrameStyle::None),
             e => Err(format!(
                 "Unknown pane frame style: '{}' (expected 'full', 'titles' or 'none')",
+                e
+            )
+            .into()),
+        }
+    }
+}
+
+/// Whether a stack shows its titles in a column (vertical) or in a row (horizontal)
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StackListOrientation {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+impl std::fmt::Display for StackListOrientation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StackListOrientation::Vertical => write!(f, "vertical"),
+            StackListOrientation::Horizontal => write!(f, "horizontal"),
+        }
+    }
+}
+
+impl FromStr for StackListOrientation {
+    type Err = Box<dyn std::error::Error>;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "vertical" => Ok(StackListOrientation::Vertical),
+            "horizontal" => Ok(StackListOrientation::Horizontal),
+            e => Err(format!(
+                "Unknown stack list orientation: '{}' (expected 'vertical' or 'horizontal')",
                 e
             )
             .into()),
@@ -375,6 +408,26 @@ pub struct Options {
     #[serde(default)]
     pub grapheme_clusters: Option<bool>,
 
+    #[clap(
+        long,
+        value_parser,
+        help = "Whether a focused mirror of a pane may resize that pane's program to the \
+                mirror's size, and whether new mirrors resize their source pane by default \
+                (true or false, default true)"
+    )]
+    #[serde(default)]
+    pub mirror_resizes_source_pane: Option<bool>,
+
+    #[clap(
+        long,
+        value_parser,
+        help = "An extra key that gives typing back to a plugin while a live pane view inside it \
+                is taking the keyboard (default: none, Alt Enter, the inbox key or a click outside \
+                always do it; a key written twice means pressing it twice)"
+    )]
+    #[serde(default)]
+    pub live_view_release_key: Option<String>,
+
     /// Whether to make sure a local web server is running when a new Zellij session starts.
     /// This web server will allow creating new sessions and attaching to existing ones that have
     /// opted in to being shared in the browser.
@@ -416,6 +469,12 @@ pub struct Options {
     #[clap(long, value_parser)]
     #[serde(default)]
     pub stacked_pane_list: Option<bool>,
+
+    /// Whether new stacks show their titles in a column (vertical) or in a row (horizontal)
+    /// default is vertical
+    #[clap(long, value_enum, hide_possible_values = true, value_parser)]
+    #[serde(default)]
+    pub stacked_pane_list_orientation: Option<StackListOrientation>,
 
     /// Whether to show startup tips when starting a new session
     /// default is true
@@ -516,11 +575,12 @@ pub struct Options {
     #[clap(long, value_parser)]
     pub post_command_discovery_hook: Option<String>,
 
-    /// Number of async worker tasks to spawn per active client.
+    /// Number of background threads used by `zellij attach <url>` when it connects to a session
+    /// on another machine. One set is made for that program, not one per client; the web server,
+    /// browser clients and local sessions are not affected.
     ///
-    /// Allocating few tasks may result in resource contention and lags. Small values (around 4)
-    /// should typically work best. Set to 0 to use the number of (physical) CPU cores.
-    /// NOTE: This only applies to web clients at the moment.
+    /// Most of the work runs on the main thread, so these threads are usually idle. Set to 0 to
+    /// use the number of (physical) CPU cores.
     #[clap(long)]
     pub client_async_worker_tasks: Option<usize>,
 
@@ -557,6 +617,30 @@ pub struct Options {
     )]
     #[serde(default)]
     pub on_quit: Option<OnQuit>,
+
+    #[clap(
+        long,
+        value_parser,
+        help = "Which bars a new session starts with hidden: bar names separated by commas (eg. tab-bar,status-bar), all or none. Default is none"
+    )]
+    #[serde(default)]
+    pub bars_hidden_on_start: Option<HiddenBars>,
+
+    #[clap(
+        long,
+        value_parser,
+        help = "Whether to briefly show what was hidden and how to show it again when bars are hidden (true or false), default is true"
+    )]
+    #[serde(default)]
+    pub hidden_bars_notification: Option<bool>,
+
+    #[clap(
+        long,
+        value_parser,
+        help = "Whether to show the current mode's keys in a corner while a bar that would show them is hidden (true or false), default is true"
+    )]
+    #[serde(default)]
+    pub mode_hints_when_bars_hidden: Option<bool>,
 }
 
 #[derive(ValueEnum, Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
@@ -703,10 +787,19 @@ impl Options {
             .support_kitty_graphics_protocol
             .or(self.support_kitty_graphics_protocol);
         let grapheme_clusters = other.grapheme_clusters.or(self.grapheme_clusters);
+        let mirror_resizes_source_pane = other
+            .mirror_resizes_source_pane
+            .or(self.mirror_resizes_source_pane);
+        let live_view_release_key = other
+            .live_view_release_key
+            .or_else(|| self.live_view_release_key.clone());
         let web_server = other.web_server.or(self.web_server);
         let web_sharing = other.web_sharing.or(self.web_sharing);
         let stacked_resize = other.stacked_resize.or(self.stacked_resize);
         let stacked_pane_list = other.stacked_pane_list.or(self.stacked_pane_list);
+        let stacked_pane_list_orientation = other
+            .stacked_pane_list_orientation
+            .or(self.stacked_pane_list_orientation);
         let show_startup_tips = other.show_startup_tips.or(self.show_startup_tips);
         let show_release_notes = other.show_release_notes.or(self.show_release_notes);
         let advanced_mouse_actions = other.advanced_mouse_actions.or(self.advanced_mouse_actions);
@@ -756,8 +849,18 @@ impl Options {
             .swap_layout_notification
             .or(self.swap_layout_notification);
         let on_quit = other.on_quit.or(self.on_quit);
+        let bars_hidden_on_start = other
+            .bars_hidden_on_start
+            .or(self.bars_hidden_on_start.clone());
+        let hidden_bars_notification = other
+            .hidden_bars_notification
+            .or(self.hidden_bars_notification);
+        let mode_hints_when_bars_hidden = other
+            .mode_hints_when_bars_hidden
+            .or(self.mode_hints_when_bars_hidden);
 
         Options {
+            stacked_pane_list_orientation,
             simplified_ui,
             theme,
             theme_dark,
@@ -797,6 +900,8 @@ impl Options {
             support_kitty_keyboard_protocol,
             support_kitty_graphics_protocol,
             grapheme_clusters,
+            mirror_resizes_source_pane,
+            live_view_release_key,
             web_server,
             web_sharing,
             stacked_resize,
@@ -828,6 +933,9 @@ impl Options {
             session_indicator,
             swap_layout_notification,
             on_quit,
+            bars_hidden_on_start,
+            hidden_bars_notification,
+            mode_hints_when_bars_hidden,
         }
     }
 
@@ -908,10 +1016,19 @@ impl Options {
             .support_kitty_graphics_protocol
             .or(self.support_kitty_graphics_protocol);
         let grapheme_clusters = other.grapheme_clusters.or(self.grapheme_clusters);
+        let mirror_resizes_source_pane = other
+            .mirror_resizes_source_pane
+            .or(self.mirror_resizes_source_pane);
+        let live_view_release_key = other
+            .live_view_release_key
+            .or_else(|| self.live_view_release_key.clone());
         let web_server = other.web_server.or(self.web_server);
         let web_sharing = other.web_sharing.or(self.web_sharing);
         let stacked_resize = other.stacked_resize.or(self.stacked_resize);
         let stacked_pane_list = other.stacked_pane_list.or(self.stacked_pane_list);
+        let stacked_pane_list_orientation = other
+            .stacked_pane_list_orientation
+            .or(self.stacked_pane_list_orientation);
         let show_startup_tips = other.show_startup_tips.or(self.show_startup_tips);
         let show_release_notes = other.show_release_notes.or(self.show_release_notes);
         let advanced_mouse_actions = other.advanced_mouse_actions.or(self.advanced_mouse_actions);
@@ -962,8 +1079,20 @@ impl Options {
             self.swap_layout_notification,
         );
         let on_quit = other.on_quit.or(self.on_quit);
+        let bars_hidden_on_start = other
+            .bars_hidden_on_start
+            .or(self.bars_hidden_on_start.clone());
+        let hidden_bars_notification = merge_bool(
+            other.hidden_bars_notification,
+            self.hidden_bars_notification,
+        );
+        let mode_hints_when_bars_hidden = merge_bool(
+            other.mode_hints_when_bars_hidden,
+            self.mode_hints_when_bars_hidden,
+        );
 
         Options {
+            stacked_pane_list_orientation,
             simplified_ui,
             theme,
             theme_dark,
@@ -1003,6 +1132,8 @@ impl Options {
             support_kitty_keyboard_protocol,
             support_kitty_graphics_protocol,
             grapheme_clusters,
+            mirror_resizes_source_pane,
+            live_view_release_key,
             web_server,
             web_sharing,
             stacked_resize,
@@ -1034,6 +1165,9 @@ impl Options {
             session_indicator,
             swap_layout_notification,
             on_quit,
+            bars_hidden_on_start,
+            hidden_bars_notification,
+            mode_hints_when_bars_hidden,
         }
     }
 
